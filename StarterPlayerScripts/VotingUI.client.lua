@@ -1,12 +1,11 @@
 --[[
     VotingUI.client.lua (CLIENT)
-    Professional voting UI with 3D map previews
-    Based on Roblox dev forum best practices
+    Professional voting UI with map preview placeholders
+    Fixed: No ServerStorage access from client
 ]]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Players = game:GetService("Players")
-local StarterGui = game:GetService("StarterGui")
 local TweenService = game:GetService("TweenService")
 
 local player = Players.LocalPlayer
@@ -32,6 +31,16 @@ local votingState = {
 local votingUI
 local mapButtons = {}
 local modeButtons = {}
+
+-- Map colors for visual variety
+local mapColors = {
+    Color3.fromRGB(80, 120, 180),
+    Color3.fromRGB(120, 80, 180),
+    Color3.fromRGB(180, 80, 120),
+    Color3.fromRGB(80, 180, 120),
+    Color3.fromRGB(180, 140, 80),
+    Color3.fromRGB(100, 180, 180),
+}
 
 -- Create the voting UI
 local function createVotingUI()
@@ -253,6 +262,10 @@ local function createModeButton(parent, modeData)
             return
         end
 
+        -- Update local state immediately for responsiveness
+        votingState.myModeVote = modeData.Name
+        updateVoteDisplay()
+
         -- Send vote to server
         votingEvent:FireServer({
             action = "vote",
@@ -284,49 +297,42 @@ local function createModeButton(parent, modeData)
     return button
 end
 
--- Create 3D preview of map using ViewportFrame
-local function createMapPreview(mapModel)
-    local viewport = Instance.new("ViewportFrame")
-    viewport.Size = UDim2.new(1, 0, 1, -50)
-    viewport.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
-    viewport.BorderSizePixel = 0
+-- Create map preview with gradient background
+local function createMapPreview(index)
+    local preview = Instance.new("Frame")
+    preview.Size = UDim2.new(1, 0, 1, -50)
+    preview.BackgroundColor3 = mapColors[(index % #mapColors) + 1]
+    preview.BorderSizePixel = 0
 
     local corner = Instance.new("UICorner")
     corner.CornerRadius = UDim.new(0, 6)
-    corner.Parent = viewport
+    corner.Parent = preview
 
-    -- Try to clone and display the map
-    pcall(function()
-        if mapModel and mapModel:IsA("Model") then
-            local clone = mapModel:Clone()
-            clone.Parent = viewport
+    -- Gradient overlay
+    local gradient = Instance.new("UIGradient")
+    gradient.Color = ColorSequence.new{
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 255, 255)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(180, 180, 180))
+    }
+    gradient.Rotation = 45
+    gradient.Parent = preview
 
-            -- Create camera
-            local camera = Instance.new("Camera")
-            camera.Parent = viewport
-            viewport.CurrentCamera = camera
+    -- Map icon
+    local icon = Instance.new("ImageLabel")
+    icon.Size = UDim2.new(0, 60, 0, 60)
+    icon.Position = UDim2.new(0.5, 0, 0.5, 0)
+    icon.AnchorPoint = Vector2.new(0.5, 0.5)
+    icon.BackgroundTransparency = 1
+    icon.Image = "rbxasset://textures/ui/TopBar/inventoryOn.png"
+    icon.ImageColor3 = Color3.fromRGB(255, 255, 255)
+    icon.ImageTransparency = 0.3
+    icon.Parent = preview
 
-            -- Position camera to view the map
-            local cf, size = clone:GetBoundingBox()
-            local maxSize = math.max(size.X, size.Y, size.Z)
-            local distance = maxSize * 1.5
-
-            camera.CFrame = CFrame.new(cf.Position + Vector3.new(distance * 0.5, distance * 0.4, distance * 0.5)) * CFrame.Angles(math.rad(-20), math.rad(-45), 0)
-            camera.Focus = CFrame.new(cf.Position)
-
-            -- Add lighting
-            local light = Instance.new("PointLight")
-            light.Brightness = 2
-            light.Range = 60
-            light.Parent = clone
-        end
-    end)
-
-    return viewport
+    return preview
 end
 
 -- Create map card
-local function createMapCard(parent, mapData)
+local function createMapCard(parent, mapData, index)
     local card = Instance.new("TextButton")
     card.Name = mapData.Name
     card.BackgroundColor3 = Color3.fromRGB(40, 40, 45)
@@ -338,13 +344,8 @@ local function createMapCard(parent, mapData)
     corner.CornerRadius = UDim.new(0, 10)
     corner.Parent = card
 
-    -- Try to get map model from ServerStorage for preview
-    local serverStorage = game:GetService("ServerStorage")
-    local mapsFolder = serverStorage:FindFirstChild("Maps")
-    local mapModel = mapsFolder and mapsFolder:FindFirstChild(mapData.ModelName)
-
     -- Preview area
-    local preview = createMapPreview(mapModel)
+    local preview = createMapPreview(index)
     preview.Position = UDim2.new(0, 0, 0, 0)
     preview.Parent = card
 
@@ -398,6 +399,10 @@ local function createMapCard(parent, mapData)
         if not votingState.votingOpen or votingState.voteLocked then
             return
         end
+
+        -- Update local state immediately for responsiveness
+        votingState.myMapVote = mapData.Name
+        updateVoteDisplay()
 
         -- Send vote to server
         votingEvent:FireServer({
@@ -463,14 +468,14 @@ local function populateVotingUI()
     end
 
     -- Create map cards
-    for _, map in ipairs(Config.Maps) do
-        local card = createMapCard(mapScroll, map)
+    for i, map in ipairs(Config.Maps) do
+        local card = createMapCard(mapScroll, map, i)
         mapButtons[map.Name] = card
     end
 end
 
 -- Update vote counts and highlights
-local function updateVoteDisplay()
+function updateVoteDisplay()
     -- Update mode buttons
     for modeName, button in pairs(modeButtons) do
         local count = votingState.modeVotes[modeName] or 0
@@ -597,4 +602,4 @@ roundEvent.OnClientEvent:Connect(function(data)
     end
 end)
 
-print("[VotingUI] Voting UI client loaded - Professional edition with 3D previews")
+print("[VotingUI] Voting UI loaded - Fixed client version")
