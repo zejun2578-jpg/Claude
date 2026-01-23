@@ -1,7 +1,6 @@
 --[[
     VotingUI.client.lua (CLIENT)
-    Professional voting UI with map preview placeholders
-    Fixed: No ServerStorage access from client
+    Professional voting UI - Fixed remote waiting
 ]]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -11,11 +10,33 @@ local TweenService = game:GetService("TweenService")
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 
--- Wait for config and remotes
-local Config = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Config"))
-local remotesFolder = ReplicatedStorage:WaitForChild("Remotes")
-local votingEvent = remotesFolder:WaitForChild("VotingEvent")
-local roundEvent = remotesFolder:WaitForChild("RoundEvent")
+print("[VotingUI] Client loading...")
+
+-- Wait for remotes to be created by server
+local remotesFolder = ReplicatedStorage:WaitForChild("Remotes", 30)
+if not remotesFolder then
+    warn("[VotingUI] RemoteFolder not found! Server may not be running RoundSystem")
+    return
+end
+
+local votingEvent = remotesFolder:WaitForChild("VotingEvent", 30)
+local roundEvent = remotesFolder:WaitForChild("RoundEvent", 30)
+
+if not votingEvent or not roundEvent then
+    warn("[VotingUI] Remote events not found! Check RoundSystem.server.lua")
+    return
+end
+
+-- Wait for config
+local modulesFolder = ReplicatedStorage:WaitForChild("Modules", 10)
+if not modulesFolder then
+    warn("[VotingUI] Modules folder not found!")
+    return
+end
+
+local Config = require(modulesFolder:WaitForChild("Config"))
+
+print("[VotingUI] All dependencies loaded successfully")
 
 -- Voting state
 local votingState = {
@@ -245,7 +266,7 @@ local function createModeButton(parent, modeData)
     voteCount.TextXAlignment = Enum.TextXAlignment.Left
     voteCount.Parent = button
 
-    -- Checkmark (hidden by default)
+    -- Checkmark
     local checkmark = Instance.new("ImageLabel")
     checkmark.Name = "Checkmark"
     checkmark.Size = UDim2.new(0, 24, 0, 24)
@@ -262,7 +283,7 @@ local function createModeButton(parent, modeData)
             return
         end
 
-        -- Update local state immediately for responsiveness
+        -- Update local state immediately
         votingState.myModeVote = modeData.Name
         updateVoteDisplay()
 
@@ -297,7 +318,7 @@ local function createModeButton(parent, modeData)
     return button
 end
 
--- Create map preview with gradient background
+-- Create map preview with gradient
 local function createMapPreview(index)
     local preview = Instance.new("Frame")
     preview.Size = UDim2.new(1, 0, 1, -50)
@@ -308,7 +329,7 @@ local function createMapPreview(index)
     corner.CornerRadius = UDim.new(0, 6)
     corner.Parent = preview
 
-    -- Gradient overlay
+    -- Gradient
     local gradient = Instance.new("UIGradient")
     gradient.Color = ColorSequence.new{
         ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 255, 255)),
@@ -344,7 +365,7 @@ local function createMapCard(parent, mapData, index)
     corner.CornerRadius = UDim.new(0, 10)
     corner.Parent = card
 
-    -- Preview area
+    -- Preview
     local preview = createMapPreview(index)
     preview.Position = UDim2.new(0, 0, 0, 0)
     preview.Parent = card
@@ -375,7 +396,7 @@ local function createMapCard(parent, mapData, index)
     voteCount.TextXAlignment = Enum.TextXAlignment.Left
     voteCount.Parent = card
 
-    -- Checkmark overlay
+    -- Checkmark
     local checkmark = Instance.new("ImageLabel")
     checkmark.Name = "Checkmark"
     checkmark.Size = UDim2.new(0, 40, 0, 40)
@@ -386,7 +407,7 @@ local function createMapCard(parent, mapData, index)
     checkmark.Visible = false
     checkmark.Parent = card
 
-    -- Selection border
+    -- Border
     local border = Instance.new("UIStroke")
     border.Name = "Border"
     border.Color = Color3.fromRGB(100, 255, 100)
@@ -400,7 +421,7 @@ local function createMapCard(parent, mapData, index)
             return
         end
 
-        -- Update local state immediately for responsiveness
+        -- Update local state immediately
         votingState.myMapVote = mapData.Name
         updateVoteDisplay()
 
@@ -435,7 +456,7 @@ local function createMapCard(parent, mapData, index)
     return card
 end
 
--- Populate the UI with maps and modes
+-- Populate UI
 local function populateVotingUI()
     if not votingUI then return end
 
@@ -445,7 +466,7 @@ local function populateVotingUI()
     local modeList = container.Content.ModeSection.ModeList
     local mapScroll = container.Content.MapSection.MapScroll
 
-    -- Clear existing buttons
+    -- Clear existing
     for _, child in ipairs(modeList:GetChildren()) do
         if child:IsA("TextButton") then
             child:Destroy()
@@ -472,11 +493,13 @@ local function populateVotingUI()
         local card = createMapCard(mapScroll, map, i)
         mapButtons[map.Name] = card
     end
+
+    print("[VotingUI] Populated UI with", #Config.GetEnabledModes(), "modes and", #Config.Maps, "maps")
 end
 
--- Update vote counts and highlights
+-- Update vote display
 function updateVoteDisplay()
-    -- Update mode buttons
+    -- Update modes
     for modeName, button in pairs(modeButtons) do
         local count = votingState.modeVotes[modeName] or 0
         local voteLabel = button:FindFirstChild("VoteCount")
@@ -486,7 +509,6 @@ function updateVoteDisplay()
             voteLabel.Text = count .. (count == 1 and " vote" or " votes")
         end
 
-        -- Highlight if player voted for this
         local isMyVote = votingState.myModeVote == modeName
         if checkmark then
             checkmark.Visible = isMyVote
@@ -495,7 +517,7 @@ function updateVoteDisplay()
         button.BackgroundColor3 = isMyVote and Color3.fromRGB(50, 100, 50) or Color3.fromRGB(40, 40, 45)
     end
 
-    -- Update map cards
+    -- Update maps
     for mapName, card in pairs(mapButtons) do
         local count = votingState.mapVotes[mapName] or 0
         local voteLabel = card:FindFirstChild("VoteCount")
@@ -506,7 +528,6 @@ function updateVoteDisplay()
             voteLabel.Text = count .. (count == 1 and " vote" or " votes")
         end
 
-        -- Highlight if player voted for this
         local isMyVote = votingState.myMapVote == mapName
         if checkmark then
             checkmark.Visible = isMyVote
@@ -529,7 +550,6 @@ votingEvent.OnClientEvent:Connect(function(data)
 
         updateVoteDisplay()
 
-        -- Update timer color if locked
         if votingUI and votingUI.Enabled then
             local timer = votingUI.Container.Header:FindFirstChild("Timer")
             if timer and data.voteLocked then
@@ -544,13 +564,15 @@ end)
 roundEvent.OnClientEvent:Connect(function(data)
     if data.action == "stateChange" then
         if data.state == "Voting" then
-            -- Reset voting state
+            print("[VotingUI] Voting phase started!")
+
+            -- Reset state
             votingState.votingOpen = true
             votingState.voteLocked = false
             votingState.myMapVote = nil
             votingState.myModeVote = nil
 
-            -- Show UI
+            -- Create UI if needed
             if not votingUI then
                 votingUI = createVotingUI()
             end
@@ -565,14 +587,12 @@ roundEvent.OnClientEvent:Connect(function(data)
                 Size = UDim2.new(0, 1100, 0, 700)
             }):Play()
 
-            -- Request current vote state
+            -- Request vote state
             task.wait(0.1)
             votingEvent:FireServer({action = "request"})
-
-            print("[VotingUI] Voting opened")
         else
             -- Close UI
-            if votingUI then
+            if votingUI and votingUI.Enabled then
                 local container = votingUI.Container
                 TweenService:Create(container, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
                     Size = UDim2.new(0, 0, 0, 0)
@@ -585,13 +605,12 @@ roundEvent.OnClientEvent:Connect(function(data)
             print("[VotingUI] Voting closed")
         end
     elseif data.action == "timerUpdate" then
-        -- Update timer display
+        -- Update timer
         if votingUI and votingUI.Enabled then
             local timer = votingUI.Container.Header:FindFirstChild("Timer")
             if timer and not votingState.voteLocked then
                 timer.Text = data.timeRemaining .. "s"
 
-                -- Change color when time is low
                 if data.timeRemaining <= 5 then
                     timer.TextColor3 = Color3.fromRGB(255, 100, 100)
                 else
@@ -602,4 +621,4 @@ roundEvent.OnClientEvent:Connect(function(data)
     end
 end)
 
-print("[VotingUI] Voting UI loaded - Fixed client version")
+print("[VotingUI] Voting UI loaded successfully!")
