@@ -14,9 +14,10 @@
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local Config = require(ReplicatedStorage.Modules.Config)
-local RoundState = require(ReplicatedStorage.Modules.Shared.RoundState)
-local Signal = require(ReplicatedStorage.Modules.Util.Signal)
+local Modules = ReplicatedStorage:WaitForChild("Modules", 10)
+local Config = require(Modules:WaitForChild("Config"))
+local RoundState = require(Modules:WaitForChild("RoundState"))
+local Signal = require(Modules:WaitForChild("Signal"))
 
 local RewardService = {}
 

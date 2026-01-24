@@ -10,9 +10,21 @@ local Teams = game:GetService("Teams")
 local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local Config = require(ReplicatedStorage.Modules.Config)
-local RoundState = require(ReplicatedStorage.Modules.Shared.RoundState)
-local Signal = require(ReplicatedStorage.Modules.Util.Signal)
+-- Flexible module loading
+local Modules = ReplicatedStorage:WaitForChild("Modules", 10)
+
+local function safeRequire(parent, name)
+    local module = parent:FindFirstChild(name) or parent:FindFirstChild(name, true)
+    if module then
+        return require(module)
+    end
+    warn("[RoundService] Could not find module:", name)
+    return nil
+end
+
+local Config = safeRequire(Modules, "Config")
+local RoundState = safeRequire(Modules, "RoundState")
+local Signal = safeRequire(Modules, "Signal")
 
 local RoundService = {}
 

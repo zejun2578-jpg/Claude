@@ -16,8 +16,9 @@ local ContentProvider = game:GetService("ContentProvider")
 local RunService = game:GetService("RunService")
 local Workspace = workspace
 
-local Config = require(ReplicatedStorage.Modules.Config)
-local Signal = require(ReplicatedStorage.Modules.Util.Signal)
+local Modules = ReplicatedStorage:WaitForChild("Modules", 10)
+local Config = require(Modules:WaitForChild("Config"))
+local Signal = require(Modules:WaitForChild("Signal"))
 
 local MapService = {}
 

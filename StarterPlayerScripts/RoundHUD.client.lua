@@ -33,7 +33,8 @@ end
 
 local RoundEvent = Remotes:WaitForChild("RoundEvent", 30)
 
-local RoundState = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Shared"):WaitForChild("RoundState"))
+local Modules = ReplicatedStorage:WaitForChild("Modules", 10)
+local RoundState = require(Modules:WaitForChild("RoundState", 10))
 
 --------------------------------------------------------------------------------
 -- THEME
