@@ -1,404 +1,347 @@
 --!nocheck
 -- StarterPlayerScripts/MapLoadingCinematic.client.lua
 -- ============================================================================
--- LOADING MAP CINEMATIC
--- Shows a spinning aerial view of the map while loading with progress counter
--- Based on DevForum camera animation techniques with TweenService
+-- MAP LOADING CINEMATIC
+-- Shows the map being built with parts appearing progressively
+-- Camera spins around the map while loading
+-- Like Natural Disaster Survival style loading
 -- ============================================================================
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TweenService = game:GetService("TweenService")
 local RunService = game:GetService("RunService")
-local Lighting = game:GetService("Lighting")
 
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 
 -- Wait for remotes
 local Remotes = ReplicatedStorage:WaitForChild("Remotes", 30)
-if not Remotes then
-	warn("[MapLoadingCinematic] Remotes folder not found!")
-	return
-end
+if not Remotes then return end
 
 local MapLoadingEvent = Remotes:WaitForChild("MapLoadingEvent", 10)
-if not MapLoadingEvent then
-	warn("[MapLoadingCinematic] MapLoadingEvent not found!")
-	return
-end
+if not MapLoadingEvent then return end
 
 -- ============================================================================
--- UI SETUP
+-- STATE
 -- ============================================================================
+local isLoading = false
 local loadingGui = nil
-local mainFrame = nil
-local titleLabel = nil
-local progressLabel = nil
-local progressBar = nil
-local progressBarFill = nil
-local mapNameLabel = nil
+local spinConnection = nil
+local originalCameraType = nil
+local currentAngle = 0
+local totalParts = 0
+local loadedParts = 0
 
+-- ============================================================================
+-- CAMERA SETTINGS
+-- ============================================================================
+local CAMERA_DISTANCE = 200
+local CAMERA_HEIGHT = 150
+local SPIN_SPEED = 0.3 -- radians per second
+local CAMERA_TILT = -25 -- degrees looking down
+
+-- ============================================================================
+-- CREATE LOADING UI
+-- ============================================================================
 local function createLoadingUI()
-	if loadingGui then return end
+	if loadingGui then
+		loadingGui:Destroy()
+	end
 
 	loadingGui = Instance.new("ScreenGui")
-	loadingGui.Name = "MapLoadingCinematic"
+	loadingGui.Name = "MapLoadingUI"
 	loadingGui.IgnoreGuiInset = true
 	loadingGui.ResetOnSpawn = false
 	loadingGui.DisplayOrder = 10000
-	loadingGui.Enabled = false
 	loadingGui.Parent = player:WaitForChild("PlayerGui")
 
-	-- Background dim
-	local bg = Instance.new("Frame")
-	bg.Name = "Background"
-	bg.Size = UDim2.fromScale(1, 1)
-	bg.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-	bg.BackgroundTransparency = 0.3
-	bg.BorderSizePixel = 0
-	bg.Parent = loadingGui
+	-- Semi-transparent dark overlay at edges
+	local overlay = Instance.new("Frame")
+	overlay.Name = "Overlay"
+	overlay.Size = UDim2.fromScale(1, 1)
+	overlay.BackgroundTransparency = 1
+	overlay.Parent = loadingGui
 
-	-- Main container
-	mainFrame = Instance.new("Frame")
-	mainFrame.Name = "MainFrame"
-	mainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
-	mainFrame.Position = UDim2.fromScale(0.5, 0.5)
-	mainFrame.Size = UDim2.fromScale(0.8, 0.8)
-	mainFrame.BackgroundTransparency = 1
-	mainFrame.Parent = loadingGui
+	-- Top bar
+	local topBar = Instance.new("Frame")
+	topBar.Name = "TopBar"
+	topBar.Size = UDim2.new(1, 0, 0, 120)
+	topBar.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	topBar.BackgroundTransparency = 0.3
+	topBar.BorderSizePixel = 0
+	topBar.Parent = overlay
 
-	-- Title "Loading Map"
-	titleLabel = Instance.new("TextLabel")
-	titleLabel.Name = "Title"
-	titleLabel.AnchorPoint = Vector2.new(0.5, 0)
-	titleLabel.Position = UDim2.fromScale(0.5, 0.05)
-	titleLabel.Size = UDim2.fromScale(0.8, 0.1)
-	titleLabel.BackgroundTransparency = 1
-	titleLabel.Font = Enum.Font.GothamBold
-	titleLabel.TextColor3 = Color3.fromRGB(180, 60, 60)
-	titleLabel.TextScaled = true
-	titleLabel.Text = "Loading Map"
-	titleLabel.TextStrokeTransparency = 0.5
-	titleLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
-	titleLabel.Parent = mainFrame
+	local topGradient = Instance.new("UIGradient")
+	topGradient.Rotation = 90
+	topGradient.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0),
+		NumberSequenceKeypoint.new(0.7, 0),
+		NumberSequenceKeypoint.new(1, 1)
+	})
+	topGradient.Parent = topBar
 
-	-- Map name label
-	mapNameLabel = Instance.new("TextLabel")
-	mapNameLabel.Name = "MapName"
-	mapNameLabel.AnchorPoint = Vector2.new(0.5, 0)
-	mapNameLabel.Position = UDim2.fromScale(0.5, 0.15)
-	mapNameLabel.Size = UDim2.fromScale(0.6, 0.06)
-	mapNameLabel.BackgroundTransparency = 1
-	mapNameLabel.Font = Enum.Font.GothamSemibold
-	mapNameLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
-	mapNameLabel.TextScaled = true
-	mapNameLabel.Text = ""
-	mapNameLabel.Parent = mainFrame
+	-- Bottom bar
+	local bottomBar = Instance.new("Frame")
+	bottomBar.Name = "BottomBar"
+	bottomBar.AnchorPoint = Vector2.new(0, 1)
+	bottomBar.Position = UDim2.fromScale(0, 1)
+	bottomBar.Size = UDim2.new(1, 0, 0, 200)
+	bottomBar.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	bottomBar.BackgroundTransparency = 0.3
+	bottomBar.BorderSizePixel = 0
+	bottomBar.Parent = overlay
 
-	-- Progress counter (like 601/793 in screenshot)
-	progressLabel = Instance.new("TextLabel")
-	progressLabel.Name = "Progress"
+	local bottomGradient = Instance.new("UIGradient")
+	bottomGradient.Rotation = -90
+	bottomGradient.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0),
+		NumberSequenceKeypoint.new(0.7, 0),
+		NumberSequenceKeypoint.new(1, 1)
+	})
+	bottomGradient.Parent = bottomBar
+
+	-- "Loading Map" title
+	local title = Instance.new("TextLabel")
+	title.Name = "Title"
+	title.AnchorPoint = Vector2.new(0.5, 0)
+	title.Position = UDim2.new(0.5, 0, 0, 30)
+	title.Size = UDim2.new(0.8, 0, 0, 60)
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamBold
+	title.TextColor3 = Color3.fromRGB(180, 50, 50)
+	title.TextScaled = true
+	title.Text = "Loading Map"
+	title.TextStrokeTransparency = 0.5
+	title.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	title.Parent = overlay
+
+	-- Progress counter (601/793 style)
+	local progressLabel = Instance.new("TextLabel")
+	progressLabel.Name = "ProgressLabel"
 	progressLabel.AnchorPoint = Vector2.new(0.5, 1)
-	progressLabel.Position = UDim2.fromScale(0.5, 0.92)
-	progressLabel.Size = UDim2.fromScale(0.5, 0.15)
+	progressLabel.Position = UDim2.new(0.5, 0, 1, -40)
+	progressLabel.Size = UDim2.new(0.6, 0, 0, 80)
 	progressLabel.BackgroundTransparency = 1
 	progressLabel.Font = Enum.Font.GothamBold
-	progressLabel.TextColor3 = Color3.fromRGB(180, 60, 60)
+	progressLabel.TextColor3 = Color3.fromRGB(180, 50, 50)
 	progressLabel.TextScaled = true
 	progressLabel.Text = "0/0"
 	progressLabel.TextStrokeTransparency = 0.5
 	progressLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
-	progressLabel.Parent = mainFrame
+	progressLabel.Parent = overlay
 
-	-- Progress bar background
-	progressBar = Instance.new("Frame")
-	progressBar.Name = "ProgressBar"
-	progressBar.AnchorPoint = Vector2.new(0.5, 1)
-	progressBar.Position = UDim2.fromScale(0.5, 0.78)
-	progressBar.Size = UDim2.fromScale(0.6, 0.02)
-	progressBar.BackgroundColor3 = Color3.fromRGB(40, 40, 50)
-	progressBar.BorderSizePixel = 0
-	progressBar.Parent = mainFrame
-
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0.5, 0)
-	corner.Parent = progressBar
-
-	-- Progress bar fill
-	progressBarFill = Instance.new("Frame")
-	progressBarFill.Name = "Fill"
-	progressBarFill.Size = UDim2.fromScale(0, 1)
-	progressBarFill.BackgroundColor3 = Color3.fromRGB(180, 60, 60)
-	progressBarFill.BorderSizePixel = 0
-	progressBarFill.Parent = progressBar
-
-	local fillCorner = Instance.new("UICorner")
-	fillCorner.CornerRadius = UDim.new(0.5, 0)
-	fillCorner.Parent = progressBarFill
-
-	-- Scanline effect (like in screenshot)
+	-- Scanlines effect
 	local scanlines = Instance.new("Frame")
 	scanlines.Name = "Scanlines"
 	scanlines.Size = UDim2.fromScale(1, 1)
-	scanlines.BackgroundTransparency = 0.95
-	scanlines.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-	scanlines.BorderSizePixel = 0
-	scanlines.ZIndex = 5
-	scanlines.Parent = loadingGui
+	scanlines.BackgroundTransparency = 1
+	scanlines.Parent = overlay
 
-	-- Create horizontal scanline pattern
-	for i = 0, 50 do
+	for i = 0, 100 do
 		local line = Instance.new("Frame")
 		line.Size = UDim2.new(1, 0, 0, 1)
-		line.Position = UDim2.fromScale(0, i / 50)
+		line.Position = UDim2.new(0, 0, i / 100, 0)
 		line.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-		line.BackgroundTransparency = 0.8
+		line.BackgroundTransparency = 0.9
 		line.BorderSizePixel = 0
 		line.Parent = scanlines
 	end
 
-	-- Vignette effect
-	local vignette = Instance.new("ImageLabel")
-	vignette.Name = "Vignette"
-	vignette.Size = UDim2.fromScale(1, 1)
-	vignette.BackgroundTransparency = 1
-	vignette.ImageColor3 = Color3.fromRGB(0, 0, 0)
-	vignette.ImageTransparency = 0.3
-	vignette.Image = "rbxassetid://1049219073" -- Radial gradient vignette
-	vignette.ZIndex = 4
-	vignette.Parent = loadingGui
+	return loadingGui
 end
 
 -- ============================================================================
--- CAMERA CINEMATIC
+-- GET MAP CENTER
 -- ============================================================================
-local isLoading = false
-local originalCameraType = nil
-local originalCameraCFrame = nil
-local spinConnection = nil
-
-local cameraDistance = 150
-local cameraHeight = 100
-local spinSpeed = 0.15 -- Radians per second
-local currentAngle = 0
-
 local function getMapCenter()
-	-- Find the active map container
 	local mapsFolder = workspace:FindFirstChild("Maps")
-	if not mapsFolder then return Vector3.new(0, 50, 0) end
+	if not mapsFolder then return Vector3.new(0, 50, 0), 100 end
 
-	local map = mapsFolder:FindFirstChildWhichIsA("Model") or mapsFolder:FindFirstChildWhichIsA("Folder")
-	if not map then return Vector3.new(0, 50, 0) end
-
-	-- Try to get the center of the map
 	local minBound = Vector3.new(math.huge, math.huge, math.huge)
 	local maxBound = Vector3.new(-math.huge, -math.huge, -math.huge)
 	local foundParts = false
 
-	for _, desc in ipairs(map:GetDescendants()) do
-		if desc:IsA("BasePart") then
+	for _, desc in ipairs(mapsFolder:GetDescendants()) do
+		if desc:IsA("BasePart") and desc.Transparency < 1 then
 			foundParts = true
 			local pos = desc.Position
-			local size = desc.Size / 2
 			minBound = Vector3.new(
-				math.min(minBound.X, pos.X - size.X),
-				math.min(minBound.Y, pos.Y - size.Y),
-				math.min(minBound.Z, pos.Z - size.Z)
+				math.min(minBound.X, pos.X),
+				math.min(minBound.Y, pos.Y),
+				math.min(minBound.Z, pos.Z)
 			)
 			maxBound = Vector3.new(
-				math.max(maxBound.X, pos.X + size.X),
-				math.max(maxBound.Y, pos.Y + size.Y),
-				math.max(maxBound.Z, pos.Z + size.Z)
+				math.max(maxBound.X, pos.X),
+				math.max(maxBound.Y, pos.Y),
+				math.max(maxBound.Z, pos.Z)
 			)
 		end
 	end
 
 	if not foundParts then
-		return Vector3.new(0, 50, 0)
+		return Vector3.new(0, 50, 0), 100
 	end
 
 	local center = (minBound + maxBound) / 2
-	local size = maxBound - minBound
+	local size = (maxBound - minBound).Magnitude
 
-	-- Adjust camera distance based on map size
-	cameraDistance = math.max(100, math.max(size.X, size.Z) * 0.8)
-	cameraHeight = math.max(50, size.Y + 50)
-
-	return center
+	return center, math.max(100, size * 0.6)
 end
 
-local function startCameraSpinning()
+-- ============================================================================
+-- START CAMERA SPIN
+-- ============================================================================
+local function startCameraSpin()
 	if spinConnection then
 		spinConnection:Disconnect()
 	end
 
-	-- Store original camera state
 	originalCameraType = camera.CameraType
-	originalCameraCFrame = camera.CFrame
-
-	-- Set camera to scriptable
 	camera.CameraType = Enum.CameraType.Scriptable
-
-	local mapCenter = getMapCenter()
 	currentAngle = 0
 
-	spinConnection = RunService.RenderStepped:Connect(function(deltaTime)
+	spinConnection = RunService.RenderStepped:Connect(function(dt)
 		if not isLoading then return end
 
-		currentAngle += spinSpeed * deltaTime
-		if currentAngle >= math.pi * 2 then
-			currentAngle -= math.pi * 2
+		currentAngle = currentAngle + SPIN_SPEED * dt
+		if currentAngle > math.pi * 2 then
+			currentAngle = currentAngle - math.pi * 2
 		end
 
-		-- Refresh map center periodically as map loads
-		mapCenter = getMapCenter()
+		local center, dist = getMapCenter()
+		local actualDist = math.max(CAMERA_DISTANCE, dist)
+		local actualHeight = math.max(CAMERA_HEIGHT, dist * 0.5)
 
-		-- Calculate camera position in orbit
-		local x = mapCenter.X + math.cos(currentAngle) * cameraDistance
-		local z = mapCenter.Z + math.sin(currentAngle) * cameraDistance
-		local y = mapCenter.Y + cameraHeight
+		local x = center.X + math.cos(currentAngle) * actualDist
+		local z = center.Z + math.sin(currentAngle) * actualDist
+		local y = center.Y + actualHeight
 
 		local cameraPos = Vector3.new(x, y, z)
+		local lookAt = center
 
-		-- Tilt camera down to look at map center
-		local lookAt = mapCenter + Vector3.new(0, -20, 0)
-
-		camera.CFrame = CFrame.lookAt(cameraPos, lookAt)
+		camera.CFrame = CFrame.lookAt(cameraPos, lookAt) * CFrame.Angles(math.rad(CAMERA_TILT), 0, 0)
 	end)
 end
 
-local function stopCameraSpinning()
+-- ============================================================================
+-- STOP CAMERA SPIN
+-- ============================================================================
+local function stopCameraSpin()
 	if spinConnection then
 		spinConnection:Disconnect()
 		spinConnection = nil
 	end
 
-	-- Smoothly transition back to player camera
 	if originalCameraType then
-		-- Tween back smoothly
-		local targetCFrame = originalCameraCFrame or camera.CFrame
-		local tweenInfo = TweenInfo.new(0.5, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-
-		local tween = TweenService:Create(camera, tweenInfo, {
-			CFrame = targetCFrame
-		})
-		tween:Play()
-		tween.Completed:Wait()
-
 		camera.CameraType = originalCameraType
+		originalCameraType = nil
 	end
 end
 
 -- ============================================================================
--- LOADING STATE
+-- UPDATE PROGRESS
+-- ============================================================================
+local function updateProgress(loaded, total)
+	loadedParts = loaded
+	totalParts = total
+
+	if loadingGui then
+		local label = loadingGui:FindFirstChild("Overlay")
+		if label then
+			local progressLabel = label:FindFirstChild("ProgressLabel")
+			if progressLabel then
+				progressLabel.Text = tostring(loaded) .. "/" .. tostring(total)
+			end
+		end
+	end
+end
+
+-- ============================================================================
+-- START LOADING
 -- ============================================================================
 local function startLoading(data)
 	if isLoading then return end
 	isLoading = true
 
+	totalParts = data.totalParts or 0
+	loadedParts = 0
+
 	createLoadingUI()
+	updateProgress(0, totalParts)
 
-	-- Update UI
-	if mapNameLabel then
-		mapNameLabel.Text = data.mapName or "Unknown Map"
-	end
-	if progressLabel then
-		progressLabel.Text = "0/0"
-	end
-	if progressBarFill then
-		progressBarFill.Size = UDim2.fromScale(0, 1)
-	end
-
-	-- Show UI with fade in
-	loadingGui.Enabled = true
-
-	local mainFrameTween = TweenService:Create(mainFrame, TweenInfo.new(0.3), {})
-	mainFrameTween:Play()
-
-	-- Start camera spinning
-	task.delay(0.5, function()
+	-- Delay camera spin slightly so map starts appearing
+	task.delay(0.2, function()
 		if isLoading then
-			startCameraSpinning()
+			startCameraSpin()
 		end
 	end)
 end
 
-local function updateProgress(data)
-	if not isLoading then return end
-
-	local loaded = data.loaded or 0
-	local total = data.total or 1
-	local partCount = data.partCount or total
-	local percent = data.percent or 0
-
-	if progressLabel then
-		progressLabel.Text = string.format("%d/%d", loaded, total)
-	end
-
-	if progressBarFill then
-		local progress = math.clamp(loaded / math.max(1, total), 0, 1)
-		TweenService:Create(progressBarFill, TweenInfo.new(0.2), {
-			Size = UDim2.fromScale(progress, 1)
-		}):Play()
-	end
-end
-
+-- ============================================================================
+-- END LOADING
+-- ============================================================================
 local function endLoading()
 	if not isLoading then return end
+	isLoading = false
 
-	-- Fill progress bar completely
-	if progressBarFill then
-		TweenService:Create(progressBarFill, TweenInfo.new(0.3), {
-			Size = UDim2.fromScale(1, 1)
-		}):Play()
-	end
+	stopCameraSpin()
 
-	task.wait(0.5)
-
-	-- Stop camera spinning
-	stopCameraSpinning()
-
-	-- Fade out UI
 	if loadingGui then
-		local bg = loadingGui:FindFirstChild("Background")
-		if bg then
-			TweenService:Create(bg, TweenInfo.new(0.5), {
-				BackgroundTransparency = 1
-			}):Play()
+		-- Fade out
+		local overlay = loadingGui:FindFirstChild("Overlay")
+		if overlay then
+			for _, child in ipairs(overlay:GetChildren()) do
+				if child:IsA("GuiObject") then
+					TweenService:Create(child, TweenInfo.new(0.5), {
+						BackgroundTransparency = 1
+					}):Play()
+				end
+				if child:IsA("TextLabel") then
+					TweenService:Create(child, TweenInfo.new(0.5), {
+						TextTransparency = 1,
+						TextStrokeTransparency = 1
+					}):Play()
+				end
+			end
 		end
 
-		task.wait(0.5)
-		loadingGui.Enabled = false
+		task.delay(0.6, function()
+			if loadingGui then
+				loadingGui:Destroy()
+				loadingGui = nil
+			end
+		end)
 	end
-
-	isLoading = false
 end
 
 -- ============================================================================
 -- EVENT HANDLER
 -- ============================================================================
 MapLoadingEvent.OnClientEvent:Connect(function(data)
-	if not data or typeof(data) ~= "table" then return end
+	if typeof(data) ~= "table" then return end
 
 	local action = data.action
 
 	if action == "StartLoading" then
 		startLoading(data)
+
 	elseif action == "Progress" then
-		updateProgress(data)
+		if isLoading then
+			updateProgress(data.loaded or 0, data.total or 0)
+		end
+
 	elseif action == "EndLoading" then
 		endLoading()
 	end
 end)
 
 -- ============================================================================
--- CLEANUP
+-- CLEANUP ON CHARACTER RESPAWN
 -- ============================================================================
 player.CharacterAdded:Connect(function()
-	-- Reset camera if character respawns during loading
 	if isLoading then
-		stopCameraSpinning()
+		endLoading()
 	end
 end)
 

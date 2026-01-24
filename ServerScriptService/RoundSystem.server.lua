@@ -1,25 +1,14 @@
 --!nocheck
 -- ServerScriptService/RoundSystem.server.lua
 -- ============================================================================
--- COMPLETE ROUND SYSTEM WITH:
--- - Smooth map loading/unloading (NO per-part loops, NO Destroy spike)
--- - Map pooling with PivotTo far away when inactive
--- - Reliable player teleportation (fixes falling through floor)
--- - Loading cinematic support (fires events for client camera)
--- - Kill tracking and round results integration
--- - Supports Folder maps: Game Maps/Foosha (Folder) -> Foosha (Model) inside
--- ============================================================================
---
--- SETUP REQUIREMENTS:
--- 1) Maps in ServerStorage/Game Maps OR ReplicatedStorage/Game Maps
--- 2) Each map needs a "Spawns" folder with children named #1, #2, #3...
--- 3) Put a Part named "MapSpawn" in Workspace (where maps pivot to)
--- 4) Teams: "Lobby" and "Loading" must exist in Teams service
+-- COMPLETE ROUND SYSTEM WITH PROGRESSIVE MAP LOADING
+-- - Parts appear one by one during loading (like Natural Disaster Survival)
+-- - Reliable teleportation
+-- - Smooth map unloading
 -- ============================================================================
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Players = game:GetService("Players")
-local ContentProvider = game:GetService("ContentProvider")
 local RunService = game:GetService("RunService")
 local Teams = game:GetService("Teams")
 local ServerStorage = game:GetService("ServerStorage")
@@ -61,32 +50,8 @@ local RoundResultsEvent = getOrCreateRemote("RoundResultsEvent", "RemoteEvent")
 local MapLoadingEvent = getOrCreateRemote("MapLoadingEvent", "RemoteEvent")
 local KillFeedEvent = getOrCreateRemote("KillFeedEvent", "RemoteEvent")
 
--- Optional loader hooks (safe if missing)
-local SpawnControllerState = ReplicatedStorage:FindFirstChild("SpawnControllerState")
-
-local function safeInvoke(obj, plr)
-	if not obj then return nil end
-	local ok, res = pcall(function()
-		return obj:Invoke(plr)
-	end)
-	if ok then return res end
-	return nil
-end
-
-local function HasCompletedLoading(plr)
-	local res = safeInvoke(SpawnControllerState, plr)
-	if typeof(res) == "boolean" then return res end
-	return plr:GetAttribute("HasCompletedLoading") == true or plr:GetAttribute("ReadyToPlay") == true
-end
-
-local function IsPlayerReady(plr)
-	local res = safeInvoke(SpawnControllerState, plr)
-	if typeof(res) == "boolean" then return res end
-	return plr:GetAttribute("ReadyToPlay") == true
-end
-
 -- ============================================================================
--- ROUND SETTINGS VALUES
+-- SETTINGS VALUES
 -- ============================================================================
 local RS = ReplicatedStorage:FindFirstChild("RoundSystemSettings")
 if not RS then
@@ -110,7 +75,7 @@ local GameOn = getOrCreateValue(RS, "GameOn", "BoolValue", false)
 local Status = getOrCreateValue(RS, "Status", "StringValue", "")
 local Timer = getOrCreateValue(RS, "Timer", "IntValue", 0)
 local CurrentMode = getOrCreateValue(RS, "CurrentMode", "StringValue", "")
-local CurrentMap = getOrCreateValue(RS, "CurrentMap", "StringValue", "")
+local CurrentMapName = getOrCreateValue(RS, "CurrentMap", "StringValue", "")
 local RoundNumber = getOrCreateValue(RS, "RoundNumber", "IntValue", 0)
 
 -- ============================================================================
@@ -121,7 +86,7 @@ if not MapsTemplates then
 	MapsTemplates = Instance.new("Folder")
 	MapsTemplates.Name = "Game Maps"
 	MapsTemplates.Parent = ServerStorage
-	warn("[RoundSystem] Created empty 'Game Maps' folder in ServerStorage - please add maps!")
+	warn("[RoundSystem] Created empty 'Game Maps' folder - please add maps!")
 end
 
 -- ============================================================================
@@ -130,10 +95,6 @@ end
 local ActiveMapsFolder = workspace:FindFirstChild("Maps") or Instance.new("Folder")
 ActiveMapsFolder.Name = "Maps"
 ActiveMapsFolder.Parent = workspace
-
-local InactiveMapsFolder = workspace:FindFirstChild("MapsInactive") or Instance.new("Folder")
-InactiveMapsFolder.Name = "MapsInactive"
-InactiveMapsFolder.Parent = workspace
 
 local RoundRuntime = workspace:FindFirstChild("RoundRuntime") or Instance.new("Folder")
 RoundRuntime.Name = "RoundRuntime"
@@ -148,32 +109,25 @@ local ModeVoteFolder = RS:FindFirstChild("ModeVoteSystem")
 local GameModes = { "FFA MODE", "TEAM MODE", "QUICK SWAP MODE" }
 
 -- ============================================================================
--- TUNING CONSTANTS
+-- TUNING
 -- ============================================================================
 local MinPlayers = 2
 local Intermission = 8
 local UnifiedVotingTime = 15
-local MapLoadingTime = 5
 local StartingCountdown = 4
 local RoundDuration = 180
 local SwapSlowSeconds = 10
 local SwapFastSeconds = 5
 local RoundEndDisplayTime = 6
 
--- ============================================================================
--- MAP ANCHOR SETTINGS
--- ============================================================================
-local MapAnchorName = "MapSpawn"
-local UseAnchorFullRotation = false
-local MapHeightOffset = 0
-local MapYawOffset = 0
+-- Progressive loading settings
+local PARTS_PER_BATCH = 15  -- Parts to show per frame
+local BATCH_DELAY = 0.03    -- Delay between batches
 
 -- ============================================================================
--- TELEPORT SETTINGS (based on DevForum best practices)
+-- MAP ANCHOR
 -- ============================================================================
-local TeleportHeightOffset = 5 -- Extra Y offset to prevent falling through
-local TeleportRetryCount = 3
-local TeleportRetryDelay = 0.1
+local MapAnchorName = "MapSpawn"
 
 -- ============================================================================
 -- UTILITY FUNCTIONS
@@ -182,23 +136,23 @@ local function IsAFK(plr)
 	return plr:GetAttribute("AFK") == true
 end
 
+local function HasCompletedLoading(plr)
+	return plr:GetAttribute("HasCompletedLoading") == true or plr:GetAttribute("ReadyToPlay") == true
+end
+
 local function IsValidParticipant(plr)
 	if not HasCompletedLoading(plr) then return false end
 	if IsAFK(plr) then return false end
-
 	LobbyTeam = LobbyTeam or Teams:FindFirstChild("Lobby")
 	LoadingTeam = LoadingTeam or Teams:FindFirstChild("Loading")
 	if plr.Team == LoadingTeam then return false end
-
 	return true
 end
 
 local function ActivePlayerCount()
 	local n = 0
 	for _, p in ipairs(Players:GetPlayers()) do
-		if IsValidParticipant(p) then
-			n += 1
-		end
+		if IsValidParticipant(p) then n += 1 end
 	end
 	return n
 end
@@ -229,57 +183,6 @@ local function isAlive(plr)
 	return hum and hum.Health > 0
 end
 
-local function yawFromLook(v)
-	local f = Vector3.new(v.X, 0, v.Z)
-	if f.Magnitude < 1e-6 then return 0 end
-	return math.atan2(-f.X, -f.Z)
-end
-
-local function DisableSkills(character, seconds)
-	if not character then return end
-	character:SetAttribute("UsingSkill", false)
-	character:SetAttribute("SkillsLocked", true)
-	character:SetAttribute("CantRun", true)
-	character:SetAttribute("CantDash", true)
-	character:SetAttribute("Swing", false)
-	character:SetAttribute("Attacking", false)
-
-	local bars = character:FindFirstChild("HotbarCooldowns")
-	if bars then
-		for _, v in ipairs(bars:GetDescendants()) do
-			if v:IsA("BoolValue") then v.Value = true end
-		end
-	end
-
-	if seconds and seconds > 0 then
-		task.delay(seconds, function()
-			if character.Parent then
-				character:SetAttribute("SkillsLocked", false)
-				character:SetAttribute("CantRun", false)
-				character:SetAttribute("CantDash", false)
-			end
-		end)
-	end
-end
-
-local function ForceLobbyIfAFK(plr)
-	LobbyTeam = LobbyTeam or Teams:FindFirstChild("Lobby")
-	LoadingTeam = LoadingTeam or Teams:FindFirstChild("Loading")
-	if IsAFK(plr) and plr.Team ~= LoadingTeam then
-		if LobbyTeam then plr.Team = LobbyTeam end
-	end
-end
-
-local function ForceLobbyIfNotReady(plr)
-	LobbyTeam = LobbyTeam or Teams:FindFirstChild("Lobby")
-	if not IsPlayerReady(plr) and HasCompletedLoading(plr) then
-		if LobbyTeam then plr.Team = LobbyTeam end
-	end
-end
-
--- ============================================================================
--- VOTE VALUES SETUP
--- ============================================================================
 local function EnsureVoteValues(plr)
 	if not plr:FindFirstChild("Vote") then
 		local v = Instance.new("StringValue")
@@ -296,19 +199,14 @@ local function EnsureVoteValues(plr)
 end
 
 -- ============================================================================
--- PLAYER ADDED/REMOVING
+-- PLAYER SETUP
 -- ============================================================================
 Players.PlayerAdded:Connect(function(p)
 	if p:GetAttribute("ReadyToPlay") == nil then p:SetAttribute("ReadyToPlay", false) end
 	if p:GetAttribute("HasCompletedLoading") == nil then p:SetAttribute("HasCompletedLoading", false) end
-
 	EnsureVoteValues(p)
-
 	LoadingTeam = LoadingTeam or Teams:FindFirstChild("Loading")
 	if LoadingTeam then p.Team = LoadingTeam end
-
-	p:GetAttributeChangedSignal("AFK"):Connect(function() ForceLobbyIfAFK(p) end)
-	p:GetAttributeChangedSignal("ReadyToPlay"):Connect(function() ForceLobbyIfNotReady(p) end)
 end)
 
 for _, p in ipairs(Players:GetPlayers()) do
@@ -316,7 +214,7 @@ for _, p in ipairs(Players:GetPlayers()) do
 end
 
 -- ============================================================================
--- VOTE SYSTEM SETUP
+-- VOTE SYSTEM
 -- ============================================================================
 local function SetupMaps()
 	if not VoteSystemFolder then
@@ -339,9 +237,7 @@ local function SetupMaps()
 	end
 
 	for _, v in ipairs(VoteSystemFolder:GetChildren()) do
-		if not exists[v.Name] then
-			v:Destroy()
-		end
+		if not exists[v.Name] then v:Destroy() end
 	end
 end
 
@@ -382,21 +278,6 @@ local function ResetVotes()
 	end
 end
 
-local function FireVotingToReady(phase, payload)
-	for _, p in ipairs(Players:GetPlayers()) do
-		LoadingTeam = LoadingTeam or Teams:FindFirstChild("Loading")
-		if p.Team ~= LoadingTeam and HasCompletedLoading(p) and not IsAFK(p) then
-			VotingEvent:FireClient(p, phase, payload)
-		end
-	end
-end
-
-local function EndVotingPhase()
-	for _, p in ipairs(Players:GetPlayers()) do
-		VotingEvent:FireClient(p, "End", nil)
-	end
-end
-
 local function GetRandomMaps()
 	local pool = {}
 	for _, f in ipairs(MapsTemplates:GetChildren()) do
@@ -410,15 +291,25 @@ local function GetRandomMaps()
 	for i = 1, n do
 		local idx = math.random(1, #pool)
 		local m = table.remove(pool, idx)
-
-		local imgId = "0"
-		if m:GetAttribute("MapImage") then
-			imgId = tostring(m:GetAttribute("MapImage"))
-		end
-
-		out[#out + 1] = { MapName = m.Name, MapImage = imgId }
+		local imgId = m:GetAttribute("MapImage") or "0"
+		out[#out + 1] = { MapName = m.Name, MapImage = tostring(imgId) }
 	end
 	return out
+end
+
+local function FireVotingToReady(phase, payload)
+	for _, p in ipairs(Players:GetPlayers()) do
+		LoadingTeam = LoadingTeam or Teams:FindFirstChild("Loading")
+		if p.Team ~= LoadingTeam and HasCompletedLoading(p) and not IsAFK(p) then
+			VotingEvent:FireClient(p, phase, payload)
+		end
+	end
+end
+
+local function EndVotingPhase()
+	for _, p in ipairs(Players:GetPlayers()) do
+		VotingEvent:FireClient(p, "End", nil)
+	end
 end
 
 local function StartUnifiedVoting()
@@ -457,8 +348,7 @@ local function GetHighestMode()
 			pick = v.Name
 		end
 	end
-	if not pick then pick = GameModes[math.random(1, #GameModes)] end
-	return pick
+	return pick or GameModes[math.random(1, #GameModes)]
 end
 
 local function GetHighestMap()
@@ -484,26 +374,21 @@ end
 VotingEvent.OnServerEvent:Connect(function(p, action, data)
 	LobbyTeam = LobbyTeam or Teams:FindFirstChild("Lobby")
 	LoadingTeam = LoadingTeam or Teams:FindFirstChild("Loading")
-	if IsAFK(p) then return end
-	if p.Team == LoadingTeam then return end
-
+	if IsAFK(p) or p.Team == LoadingTeam then return end
 	EnsureVoteValues(p)
 
 	if action == "VoteMode" then
 		local modeName = tostring(data)
 		local node = ModeVoteFolder:FindFirstChild(modeName)
 		if not (node and node:IsA("IntValue")) then return end
-
 		local mv = p:FindFirstChild("ModeVote")
 		if not mv then return end
-
 		if mv.Value ~= "Nothing" then
 			local prev = ModeVoteFolder:FindFirstChild(mv.Value)
 			if prev and prev:IsA("IntValue") then
 				prev.Value = math.max(0, prev.Value - 1)
 			end
 		end
-
 		mv.Value = modeName
 		node.Value += 1
 
@@ -511,58 +396,35 @@ VotingEvent.OnServerEvent:Connect(function(p, action, data)
 		local mapName = tostring(data)
 		local node = VoteSystemFolder:FindFirstChild(mapName)
 		if not (node and node:IsA("IntValue")) then return end
-
 		local vv = p:FindFirstChild("Vote")
 		if not vv then return end
-
 		if vv.Value ~= "Nothing" then
 			local prev = VoteSystemFolder:FindFirstChild(vv.Value)
 			if prev and prev:IsA("IntValue") then
 				prev.Value = math.max(0, prev.Value - 1)
 			end
 		end
-
 		vv.Value = mapName
 		node.Value += 1
 	end
 end)
 
 -- ============================================================================
--- MAP MANAGER (SMOOTH / POOLED)
+-- PROGRESSIVE MAP LOADING (Parts appear one by one)
 -- ============================================================================
-local FAR_CFRAME = CFrame.new(0, -50000, 0)
-local MapPool = {} -- [mapName] = {container=Instance, pivotModel=Model}
-local CurrentMapPack = nil -- {container, pivotModel, mapName}
+local CurrentMap = nil
+local CurrentPads = {}
+local UsedPadIndices = {}
 
 local function getAnchorCF()
 	local anchor = workspace:FindFirstChild(MapAnchorName)
-	if not (anchor and anchor:IsA("BasePart")) then
-		return CFrame.new(0, 50, 0)
+	if anchor and anchor:IsA("BasePart") then
+		return CFrame.new(anchor.Position)
 	end
-
-	local cf = anchor.CFrame
-	if not UseAnchorFullRotation then
-		cf = CFrame.new(cf.Position) * CFrame.Angles(0, yawFromLook(cf.LookVector), 0)
-	end
-
-	if MapHeightOffset ~= 0 then cf = cf * CFrame.new(0, MapHeightOffset, 0) end
-	if MapYawOffset ~= 0 then cf = cf * CFrame.Angles(0, math.rad(MapYawOffset), 0) end
-	return cf
+	return CFrame.new(0, 50, 0)
 end
 
-local function ensurePrimary(mapModel)
-	if mapModel.PrimaryPart then return true end
-	for _, d in ipairs(mapModel:GetDescendants()) do
-		if d:IsA("BasePart") then
-			mapModel.PrimaryPart = d
-			return true
-		end
-	end
-	return false
-end
-
-local function extractPivotModel(container)
-	if not container then return nil end
+local function extractMainModel(container)
 	if container:IsA("Model") then return container end
 	if container:IsA("Folder") then
 		local same = container:FindFirstChild(container.Name)
@@ -574,108 +436,130 @@ local function extractPivotModel(container)
 	return nil
 end
 
-local function countDescendants(container)
-	local count = 0
-	for _ in ipairs(container:GetDescendants()) do
-		count += 1
-	end
-	return count
-end
-
-local function preloadContainer(container, callback)
-	local assets = {}
-	for _, d in ipairs(container:GetDescendants()) do
-		if d:IsA("Decal") or d:IsA("Texture") or d:IsA("MeshPart") or d:IsA("UnionOperation") or d:IsA("Sound") then
-			assets[#assets + 1] = d
+local function collectAllParts(container)
+	local parts = {}
+	for _, desc in ipairs(container:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			table.insert(parts, desc)
 		end
 	end
-
-	if #assets == 0 then
-		if callback then callback(1, 1) end
-		return
-	end
-
-	local loaded = 0
-	local total = #assets
-
-	pcall(function()
-		ContentProvider:PreloadAsync(assets, function(assetId, status)
-			loaded += 1
-			if callback then
-				callback(loaded, total)
-			end
-		end)
-	end)
-end
-
-local function spawnOrGetMap(mapName)
-	local cached = MapPool[mapName]
-	if cached and cached.container and cached.container.Parent then
-		return cached
-	end
-
-	local template = MapsTemplates:FindFirstChild(mapName)
-	if not template then return nil end
-
-	local clone = template:Clone()
-	clone.Parent = InactiveMapsFolder
-
-	local pivotModel = extractPivotModel(clone)
-	if pivotModel and ensurePrimary(pivotModel) then
-		pivotModel:PivotTo(FAR_CFRAME)
-	end
-
-	MapPool[mapName] = { container = clone, pivotModel = pivotModel, mapName = mapName }
-
-	return MapPool[mapName]
+	return parts
 end
 
 local function unloadCurrentMap()
-	if not CurrentMapPack then return end
-	local pack = CurrentMapPack
-	CurrentMapPack = nil
-
-	if pack.pivotModel and ensurePrimary(pack.pivotModel) then
-		pack.pivotModel:PivotTo(FAR_CFRAME)
+	if CurrentMap then
+		CurrentMap:Destroy()
+		CurrentMap = nil
 	end
-	if pack.container then
-		pack.container.Parent = InactiveMapsFolder
+	-- Clear any leftover maps
+	for _, child in ipairs(ActiveMapsFolder:GetChildren()) do
+		child:Destroy()
 	end
 end
 
-local function loadMap(mapName, progressCallback)
+local function loadMapProgressively(mapName)
 	unloadCurrentMap()
 
-	local pack = spawnOrGetMap(mapName)
-	if not pack then return nil end
+	local template = MapsTemplates:FindFirstChild(mapName)
+	if not template then return nil, 0 end
 
-	-- Preload assets with progress
-	local totalParts = countDescendants(pack.container)
+	-- Clone the map
+	local clone = template:Clone()
+	local mainModel = extractMainModel(clone)
 
-	if progressCallback then
-		preloadContainer(pack.container, function(loaded, total)
-			progressCallback(loaded, total, totalParts)
-		end)
+	-- Get all parts
+	local allParts = collectAllParts(clone)
+	local totalParts = #allParts
+
+	-- Store original transparency for each part
+	local originalTransparency = {}
+	for _, part in ipairs(allParts) do
+		originalTransparency[part] = part.Transparency
+		part.Transparency = 1 -- Start invisible
 	end
 
-	pack.container.Parent = ActiveMapsFolder
+	-- Calculate map offset to position at anchor
+	local anchorCF = getAnchorCF()
+	if mainModel then
+		-- Find the map's current center
+		local minBound = Vector3.new(math.huge, math.huge, math.huge)
+		local maxBound = Vector3.new(-math.huge, -math.huge, -math.huge)
 
-	if pack.pivotModel and ensurePrimary(pack.pivotModel) then
-		pack.pivotModel:PivotTo(getAnchorCF())
+		for _, part in ipairs(allParts) do
+			local pos = part.Position
+			minBound = Vector3.new(math.min(minBound.X, pos.X), math.min(minBound.Y, pos.Y), math.min(minBound.Z, pos.Z))
+			maxBound = Vector3.new(math.max(maxBound.X, pos.X), math.max(maxBound.Y, pos.Y), math.max(maxBound.Z, pos.Z))
+		end
+
+		local mapCenter = (minBound + maxBound) / 2
+		local offset = anchorCF.Position - Vector3.new(mapCenter.X, minBound.Y, mapCenter.Z)
+
+		-- Move all parts
+		for _, part in ipairs(allParts) do
+			part.Position = part.Position + offset
+		end
 	end
 
-	CurrentMapPack = pack
-	CurrentMap.Value = mapName
+	-- Parent the map
+	clone.Parent = ActiveMapsFolder
+	CurrentMap = clone
+	CurrentMapName.Value = mapName
 
-	return pack.container
+	-- Fire start event to clients
+	for _, p in ipairs(Players:GetPlayers()) do
+		MapLoadingEvent:FireClient(p, {
+			action = "StartLoading",
+			mapName = mapName,
+			totalParts = totalParts
+		})
+	end
+
+	-- Progressively show parts
+	local loadedCount = 0
+	local batchCount = 0
+
+	for i, part in ipairs(allParts) do
+		-- Make part visible
+		part.Transparency = originalTransparency[part]
+		loadedCount += 1
+		batchCount += 1
+
+		-- Send progress update
+		if batchCount >= PARTS_PER_BATCH then
+			batchCount = 0
+			for _, p in ipairs(Players:GetPlayers()) do
+				MapLoadingEvent:FireClient(p, {
+					action = "Progress",
+					loaded = loadedCount,
+					total = totalParts
+				})
+			end
+			task.wait(BATCH_DELAY)
+		end
+	end
+
+	-- Final update
+	for _, p in ipairs(Players:GetPlayers()) do
+		MapLoadingEvent:FireClient(p, {
+			action = "Progress",
+			loaded = totalParts,
+			total = totalParts
+		})
+	end
+
+	task.wait(0.5)
+
+	-- End loading
+	for _, p in ipairs(Players:GetPlayers()) do
+		MapLoadingEvent:FireClient(p, { action = "EndLoading" })
+	end
+
+	return clone, totalParts
 end
 
 -- ============================================================================
 -- SPAWN PAD CACHE
 -- ============================================================================
-local CurrentPads = {}
-local UsedPadIndices = {}
-
 local function firstBasePart(inst)
 	if inst:IsA("BasePart") then return inst end
 	if inst:IsA("Model") then
@@ -700,7 +584,7 @@ local function buildPadsCache(mapRoot)
 	end
 
 	if not spawns then
-		warn("[RoundSystem] No Spawns folder found in map:", mapRoot.Name)
+		warn("[RoundSystem] No Spawns folder found in map!")
 		return
 	end
 
@@ -709,9 +593,7 @@ local function buildPadsCache(mapRoot)
 		local num = tonumber((node.Name or ""):match("#(%d+)"))
 		if num then
 			local p = firstBasePart(node)
-			if p then
-				pads[num] = p
-			end
+			if p then pads[num] = p end
 		end
 	end
 
@@ -723,93 +605,83 @@ local function buildPadsCache(mapRoot)
 		CurrentPads[#CurrentPads + 1] = pads[k]
 	end
 
-	if #CurrentPads == 0 then
-		warn("[RoundSystem] Spawns folder exists but no valid #N pads found!")
-	else
-		print("[RoundSystem] Found", #CurrentPads, "spawn pads")
-	end
+	print("[RoundSystem] Found", #CurrentPads, "spawn pads")
 end
 
 -- ============================================================================
--- RELIABLE TELEPORTATION (DevForum best practices)
+-- RELIABLE TELEPORTATION
 -- ============================================================================
-local function ensureCharacter(plr, timeout)
+local function waitForCharacter(plr, timeout)
 	timeout = timeout or 10
-	local t0 = os.clock()
-	while os.clock() - t0 < timeout do
+	local start = os.clock()
+	while os.clock() - start < timeout do
 		local char = plr.Character
 		if char then
-			local hum = char:FindFirstChildOfClass("Humanoid")
 			local hrp = char:FindFirstChild("HumanoidRootPart")
-			if hum and hrp and hum.Health > 0 then
-				return char, hum, hrp
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if hrp and hum and hum.Health > 0 then
+				return char, hrp, hum
 			end
 		end
-		task.wait(0.05)
+		task.wait(0.1)
 	end
 	return nil
 end
 
-local function teleportPlayerToPad(plr, pad)
-	if not pad then
-		warn("[RoundSystem] No pad provided for", plr.Name)
-		return false
-	end
-
-	local char, hum, hrp = ensureCharacter(plr, 10)
+local function teleportPlayer(plr, targetCFrame)
+	local char, hrp, hum = waitForCharacter(plr, 10)
 	if not (char and hrp) then
-		warn("[RoundSystem] Could not get character for", plr.Name)
+		warn("[RoundSystem] Could not teleport", plr.Name, "- no character")
 		return false
 	end
 
-	-- Calculate target position with height offset
-	local padHeight = (pad.Size and pad.Size.Y or 2) * 0.5
-	local targetCF = pad.CFrame * CFrame.new(0, padHeight + TeleportHeightOffset, 0)
+	-- Disable physics temporarily
+	hrp.Anchored = true
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
 
-	-- Retry teleportation multiple times (DevForum recommendation)
-	for attempt = 1, TeleportRetryCount do
-		-- Clear all velocity first
-		hrp.AssemblyLinearVelocity = Vector3.zero
-		hrp.AssemblyAngularVelocity = Vector3.zero
+	-- Wait a frame
+	RunService.Heartbeat:Wait()
 
-		-- Anchor briefly to prevent physics interference
-		hrp.Anchored = true
+	-- Set position
+	hrp.CFrame = targetCFrame
 
-		-- Set CFrame directly (more reliable than PivotTo for characters)
-		hrp.CFrame = targetCF
+	-- Wait another frame
+	RunService.Heartbeat:Wait()
 
-		-- Wait a frame for physics to settle
-		RunService.Heartbeat:Wait()
-
-		-- Verify teleportation succeeded
-		local distance = (hrp.Position - targetCF.Position).Magnitude
-		if distance < 5 then
-			-- Success - unanchor and return
-			task.defer(function()
-				task.wait(0.1)
-				if hrp and hrp.Parent then
-					hrp.Anchored = false
-				end
-			end)
-			return true
-		end
-
-		-- Teleport failed, retry
-		warn("[RoundSystem] Teleport attempt", attempt, "failed for", plr.Name, "- retrying...")
-		task.wait(TeleportRetryDelay)
-	end
-
-	-- Final attempt - just unanchor and hope for the best
+	-- Re-enable physics
 	hrp.Anchored = false
-	warn("[RoundSystem] All teleport attempts failed for", plr.Name)
-	return false
+
+	return true
+end
+
+local function teleportPlayerToPad(plr, pad)
+	if not pad then return false end
+
+	local padHeight = (pad.Size and pad.Size.Y or 2) / 2
+	local targetCF = pad.CFrame * CFrame.new(0, padHeight + 5, 0)
+
+	return teleportPlayer(plr, targetCF)
 end
 
 -- ============================================================================
--- ROUND TOKEN + CONNECTION TRACKING
+-- ROUND STATE
 -- ============================================================================
 local currentRoundId = 0
 local perRoundConns = {}
+local Participant = {}
+local PlayerPadIndex = {}
+local RoundKills = {}
+local RoundDeaths = {}
+local RoundStartTime = {}
+local RoundDeathTime = {}
+
+local RoundState = {
+	mode = "FFA",
+	FFA = {},
+	Teams = { [1] = {}, [2] = {}, [3] = {}, [4] = {} },
+	conns = {}
+}
 
 local function track(conn)
 	if typeof(conn) == "RBXScriptConnection" then
@@ -829,41 +701,21 @@ local function newRoundToken()
 	return currentRoundId
 end
 
--- ============================================================================
--- KILL TRACKING
--- ============================================================================
-local RoundKills = {} -- [player] = number
-local RoundDeaths = {} -- [player] = number
-local RoundStartTime = {} -- [player] = clock
-local RoundDeathTime = {} -- [player] = clock or nil
-
-local function trackKill(killer, victim)
-	if not GameOn.Value then return end
-	if killer and killer ~= victim then
-		RoundKills[killer] = (RoundKills[killer] or 0) + 1
-
-		-- Fire kill feed event to all clients
-		for _, p in ipairs(Players:GetPlayers()) do
-			KillFeedEvent:FireClient(p, {
-				killer = killer.Name,
-				victim = victim.Name,
-				killerKills = RoundKills[killer]
-			})
+local function clearRoundState()
+	for _, pack in pairs(RoundState.conns) do
+		for _, c in pairs(pack) do
+			if typeof(c) == "RBXScriptConnection" and c.Connected then
+				c:Disconnect()
+			end
 		end
 	end
-	if victim then
-		RoundDeaths[victim] = (RoundDeaths[victim] or 0) + 1
-		if not RoundDeathTime[victim] then
-			RoundDeathTime[victim] = os.clock()
-		end
-	end
+	RoundState = {
+		mode = "FFA",
+		FFA = {},
+		Teams = { [1] = {}, [2] = {}, [3] = {}, [4] = {} },
+		conns = {}
+	}
 end
-
--- ============================================================================
--- PARTICIPANTS / TEAMS
--- ============================================================================
-local Participant = {}
-local PlayerPadIndex = {}
 
 local function lockParticipants()
 	Participant = {}
@@ -883,10 +735,9 @@ local function lockParticipants()
 	end
 end
 
-local function setTeamReliable(plr, team, tries)
+local function setTeamReliable(plr, team)
 	if not team then return false end
-	tries = tries or 6
-	for _ = 1, tries do
+	for _ = 1, 5 do
 		plr.Team = team
 		if plr.Team == team then return true end
 		RunService.Heartbeat:Wait()
@@ -904,8 +755,7 @@ local function assignTeamsRoundRobin()
 	for _, p in ipairs(Participant) do
 		local t = Teams:FindFirstChild("Team " .. idx)
 		setTeamReliable(p, t)
-		idx += 1
-		if idx > 4 then idx = 1 end
+		idx = (idx % 4) + 1
 	end
 end
 
@@ -916,24 +766,11 @@ local function assignFFA()
 	end
 end
 
-local function reservePadsFor(listByTeamOrFFA)
+local function reservePadsFor(playerList)
 	PlayerPadIndex = {}
 	UsedPadIndices = {}
 
 	if #CurrentPads == 0 then return end
-
-	local ordered = {}
-	if listByTeamOrFFA.FFA then
-		for _, p in ipairs(listByTeamOrFFA.FFA) do
-			ordered[#ordered + 1] = p
-		end
-	else
-		for i = 1, 4 do
-			for _, p in ipairs(listByTeamOrFFA["Team " .. i] or {}) do
-				ordered[#ordered + 1] = p
-			end
-		end
-	end
 
 	local availablePads = {}
 	for i = 1, #CurrentPads do
@@ -941,7 +778,7 @@ local function reservePadsFor(listByTeamOrFFA)
 	end
 	shuffle(availablePads)
 
-	for i, p in ipairs(ordered) do
+	for i, p in ipairs(playerList) do
 		local padIdx = availablePads[((i - 1) % #availablePads) + 1]
 		PlayerPadIndex[p] = padIdx
 		if i <= #availablePads then
@@ -950,66 +787,49 @@ local function reservePadsFor(listByTeamOrFFA)
 	end
 end
 
-local function teleportAllReserved()
-	local success = 0
-	local failed = 0
-
+local function teleportAllPlayers()
 	for _, p in ipairs(Participant) do
 		local idx = PlayerPadIndex[p]
 		local pad = idx and CurrentPads[idx]
 		if pad then
-			if teleportPlayerToPad(p, pad) then
-				success += 1
-			else
-				failed += 1
-			end
-		else
-			failed += 1
+			teleportPlayerToPad(p, pad)
 		end
 	end
-
-	print("[RoundSystem] Teleported", success, "players successfully,", failed, "failed")
 end
 
 local function getUnusedPadIndex()
 	for i = 1, #CurrentPads do
-		if not UsedPadIndices[i] then
-			return i
-		end
+		if not UsedPadIndices[i] then return i end
 	end
 	return math.random(1, math.max(1, #CurrentPads))
 end
 
 -- ============================================================================
--- ROUND STATE
+-- KILL TRACKING
 -- ============================================================================
-local RoundState = {
-	mode = "FFA",
-	FFA = {},
-	Teams = { [1] = {}, [2] = {}, [3] = {}, [4] = {} },
-	conns = {}
-}
-
-local function clearRoundState()
-	for _, pack in pairs(RoundState.conns) do
-		for _, c in pairs(pack) do
-			if typeof(c) == "RBXScriptConnection" and c.Connected then
-				c:Disconnect()
-			end
+local function trackKill(killer, victim)
+	if not GameOn.Value then return end
+	if killer and killer ~= victim then
+		RoundKills[killer] = (RoundKills[killer] or 0) + 1
+		for _, p in ipairs(Players:GetPlayers()) do
+			KillFeedEvent:FireClient(p, {
+				killer = killer.Name,
+				victim = victim.Name,
+				killerKills = RoundKills[killer]
+			})
 		end
 	end
-	RoundState = {
-		mode = "FFA",
-		FFA = {},
-		Teams = { [1] = {}, [2] = {}, [3] = {}, [4] = {} },
-		conns = {}
-	}
+	if victim then
+		RoundDeaths[victim] = (RoundDeaths[victim] or 0) + 1
+		if not RoundDeathTime[victim] then
+			RoundDeathTime[victim] = os.clock()
+		end
+	end
 end
 
 local function bindDeath(plr)
 	local char = plr.Character
 	if not char then return end
-
 	local hum = char:FindFirstChildOfClass("Humanoid")
 	if not hum then return end
 
@@ -1021,7 +841,6 @@ local function bindDeath(plr)
 	end
 
 	local c = hum.Died:Connect(function()
-		-- Track kill from creator tag
 		local creatorTag = hum:FindFirstChild("creator")
 		if creatorTag and creatorTag:IsA("ObjectValue") and creatorTag.Value then
 			trackKill(creatorTag.Value, plr)
@@ -1042,9 +861,7 @@ local function bindDeath(plr)
 		end
 
 		local padIdx = PlayerPadIndex[plr]
-		if padIdx then
-			UsedPadIndices[padIdx] = nil
-		end
+		if padIdx then UsedPadIndices[padIdx] = nil end
 
 		LobbyTeam = LobbyTeam or Teams:FindFirstChild("Lobby")
 		if LobbyTeam then plr.Team = LobbyTeam end
@@ -1066,7 +883,7 @@ local function bindRespawnTeleport(plr)
 		if not GameOn.Value then return end
 		if not IsValidParticipant(plr) then return end
 
-		task.wait(0.2)
+		task.wait(0.3)
 
 		local idx = PlayerPadIndex[plr]
 		if not idx or UsedPadIndices[idx] ~= plr then
@@ -1089,9 +906,11 @@ local function bindRespawnTeleport(plr)
 	RoundState.conns[plr].spawn = conn
 end
 
+-- ============================================================================
+-- GAME MODES
+-- ============================================================================
 local function FFAAliveCount()
-	local c = 0
-	local last = nil
+	local c, last = 0, nil
 	for p, alive in pairs(RoundState.FFA) do
 		if alive and p.Parent == Players and isAlive(p) then
 			c += 1
@@ -1104,12 +923,11 @@ local function FFAAliveCount()
 end
 
 local function TeamsAliveCount()
-	local aliveTeams = 0
-	local lastI = nil
+	local aliveTeams, lastI = 0, nil
 	for i = 1, 4 do
 		for idx = #RoundState.Teams[i], 1, -1 do
 			local plr = RoundState.Teams[i][idx]
-			if not plr.Parent == Players or not isAlive(plr) then
+			if not (plr.Parent == Players and isAlive(plr)) then
 				table.remove(RoundState.Teams[i], idx)
 			end
 		end
@@ -1129,9 +947,7 @@ local function SwapTeamPositions()
 		for _, p in ipairs(RoundState.Teams[i]) do
 			if p.Parent == Players and isAlive(p) then
 				local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-				if hrp then
-					pos[i][#pos[i] + 1] = hrp.CFrame
-				end
+				if hrp then pos[i][#pos[i] + 1] = hrp.CFrame end
 			end
 		end
 	end
@@ -1142,17 +958,12 @@ local function SwapTeamPositions()
 			if p.Parent == Players and isAlive(p) then
 				local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
 				local dest = pos[nextI][j]
-				if hrp and dest then
-					hrp.CFrame = dest
-				end
+				if hrp and dest then hrp.CFrame = dest end
 			end
 		end
 	end
 end
 
--- ============================================================================
--- GAME MODES
--- ============================================================================
 local function ModeFFA(roundDuration)
 	clearRoundState()
 	RoundState.mode = "FFA"
@@ -1168,8 +979,8 @@ local function ModeFFA(roundDuration)
 		end
 	end
 
-	reservePadsFor({ FFA = Participant })
-	teleportAllReserved()
+	reservePadsFor(Participant)
+	teleportAllPlayers()
 
 	GameOn.Value = true
 	local startTime = os.clock()
@@ -1179,12 +990,7 @@ local function ModeFFA(roundDuration)
 		local remaining = math.max(0, roundDuration - elapsed)
 		Timer.Value = math.ceil(remaining)
 
-		if remaining <= 0 then
-			GameOn.Value = false
-			break
-		end
-
-		if ActivePlayerCount() < MinPlayers then
+		if remaining <= 0 or ActivePlayerCount() < MinPlayers then
 			GameOn.Value = false
 			break
 		end
@@ -1201,9 +1007,8 @@ local function ModeFFA(roundDuration)
 		task.wait(0.5)
 	end
 
-	-- Time ran out - find player with most kills
-	local bestKills = -1
-	local winner = nil
+	-- Find player with most kills
+	local bestKills, winner = -1, nil
 	for p in pairs(RoundState.FFA) do
 		if p.Parent == Players and isAlive(p) then
 			local kills = RoundKills[p] or 0
@@ -1217,8 +1022,7 @@ local function ModeFFA(roundDuration)
 	if winner then
 		return { mode = "FFA", winner = winner, text = winner.Name .. " has won with " .. bestKills .. " kills!" }
 	end
-
-	return { mode = "FFA", winner = nil, text = "Round ended - no winner." }
+	return { mode = "FFA", winner = nil, text = "Round ended." }
 end
 
 local function ModeTeams(swapSec, roundDuration)
@@ -1228,32 +1032,23 @@ local function ModeTeams(swapSec, roundDuration)
 	lockParticipants()
 	assignTeamsRoundRobin()
 
-	local buckets = { ["Team 1"] = {}, ["Team 2"] = {}, ["Team 3"] = {}, ["Team 4"] = {} }
-
 	for _, p in ipairs(Participant) do
 		if IsValidParticipant(p) then
 			local n = (p.Team and p.Team.Name) or "Team 1"
-			buckets[n] = buckets[n] or {}
-			table.insert(buckets[n], p)
-
 			local idx = tonumber(n:match("(%d+)")) or 1
 			table.insert(RoundState.Teams[idx], p)
-
 			if p.Character then bindDeath(p) end
 			bindRespawnTeleport(p)
 		end
 	end
 
-	reservePadsFor(buckets)
-	teleportAllReserved()
+	reservePadsFor(Participant)
+	teleportAllPlayers()
 
-	-- Swap positions task
 	task.spawn(function()
 		while GameOn.Value do
 			task.wait(swapSec)
-			if GameOn.Value then
-				SwapTeamPositions()
-			end
+			if GameOn.Value then SwapTeamPositions() end
 		end
 	end)
 
@@ -1265,12 +1060,7 @@ local function ModeTeams(swapSec, roundDuration)
 		local remaining = math.max(0, roundDuration - elapsed)
 		Timer.Value = math.ceil(remaining)
 
-		if remaining <= 0 then
-			GameOn.Value = false
-			break
-		end
-
-		if ActivePlayerCount() < MinPlayers then
+		if remaining <= 0 or ActivePlayerCount() < MinPlayers then
 			GameOn.Value = false
 			break
 		end
@@ -1301,14 +1091,12 @@ local Modes = {
 }
 
 -- ============================================================================
--- ROUND RESULTS CALCULATION
+-- ROUND RESULTS
 -- ============================================================================
 local function calculateRoundResults(result, roundId, mapName, modeName)
 	local now = os.clock()
-	local results = {}
-
-	-- Build leaderboard
 	local leaderboard = {}
+
 	for _, plr in ipairs(Participant) do
 		if plr.Parent == Players then
 			local startTime = RoundStartTime[plr] or now
@@ -1328,19 +1116,16 @@ local function calculateRoundResults(result, roundId, mapName, modeName)
 		end
 	end
 
-	-- Sort by: alive first, then kills, then survival time
 	table.sort(leaderboard, function(a, b)
 		if a.isAlive ~= b.isAlive then return a.isAlive end
 		if a.kills ~= b.kills then return a.kills > b.kills end
 		return a.survived > b.survived
 	end)
 
-	-- Assign placements
 	for i, entry in ipairs(leaderboard) do
 		entry.placement = i
 	end
 
-	-- Calculate rewards and send results
 	local REWARDS = {
 		Participation = 40,
 		SurvivalPer10Sec = 5,
@@ -1367,26 +1152,18 @@ local function calculateRoundResults(result, roundId, mapName, modeName)
 			local killBonus = entry.kills * REWARDS.Kill
 			local placementBonus = REWARDS.Placement[entry.placement] or 0
 			local winBonus = isWinner and (result.mode == "FFA" and REWARDS.WinFFA or REWARDS.WinTeam) or 0
-
 			local totalCoins = REWARDS.Participation + survivalBonus + killBonus + placementBonus + winBonus
 
-			-- Add coins to leaderstats
 			local leaderstats = plr:FindFirstChild("leaderstats")
 			if leaderstats then
 				local coins = leaderstats:FindFirstChild("Coins")
-				if coins then
-					coins.Value += totalCoins
-				end
-
+				if coins then coins.Value += totalCoins end
 				if isWinner then
 					local wins = leaderstats:FindFirstChild("Wins")
-					if wins then
-						wins.Value += 1
-					end
+					if wins then wins.Value += 1 end
 				end
 			end
 
-			-- Build board for client
 			local board = {}
 			for _, e in ipairs(leaderboard) do
 				table.insert(board, {
@@ -1397,7 +1174,6 @@ local function calculateRoundResults(result, roundId, mapName, modeName)
 				})
 			end
 
-			-- Fire results to client
 			RoundResultsEvent:FireClient(plr, {
 				roundId = roundId,
 				mode = modeName,
@@ -1434,7 +1210,6 @@ local function RoundSystem()
 		return
 	end
 
-	-- Intermission
 	for i = Intermission, 0, -1 do
 		if ActivePlayerCount() < MinPlayers then break end
 		say("Intermission: " .. i, 1)
@@ -1442,15 +1217,12 @@ local function RoundSystem()
 	clear()
 	if ActivePlayerCount() < MinPlayers then return end
 
-	-- Setup voting
 	SetupMaps()
 	SetupModes()
 
-	-- Voting phase
 	if not StartUnifiedVoting() then return end
 	if ActivePlayerCount() < MinPlayers then return end
 
-	-- Get results
 	local pickedMode = GetHighestMode()
 	local pickedMapName = GetHighestMap()
 
@@ -1467,56 +1239,22 @@ local function RoundSystem()
 		return
 	end
 
-	-- Fire loading event to clients for cinematic
-	for _, p in ipairs(Players:GetPlayers()) do
-		MapLoadingEvent:FireClient(p, {
-			action = "StartLoading",
-			mapName = pickedMapName,
-			totalTime = MapLoadingTime
-		})
-	end
+	say("Loading Map...", 0)
 
-	-- Load map with progress tracking
-	say("Loading Map: " .. pickedMapName, 0)
-
-	local container = loadMap(pickedMapName, function(loaded, total, partCount)
-		local progress = math.floor((loaded / math.max(1, total)) * 100)
-		for _, p in ipairs(Players:GetPlayers()) do
-			MapLoadingEvent:FireClient(p, {
-				action = "Progress",
-				loaded = loaded,
-				total = total,
-				partCount = partCount,
-				percent = progress
-			})
-		end
-	end)
+	-- Load map progressively
+	local container, totalParts = loadMapProgressively(pickedMapName)
 
 	if not container then
 		say("Map missing!", 2)
 		clear()
-		for _, p in ipairs(Players:GetPlayers()) do
-			MapLoadingEvent:FireClient(p, { action = "EndLoading" })
-		end
 		return
 	end
 
-	-- Build pads
 	buildPadsCache(container)
 
-	-- Wait for loading time
-	for i = MapLoadingTime, 1, -1 do
-		say("Loading Map: " .. pickedMapName .. " (" .. i .. ")", 1)
-	end
-
-	-- End loading cinematic
-	for _, p in ipairs(Players:GetPlayers()) do
-		MapLoadingEvent:FireClient(p, { action = "EndLoading" })
-	end
-
+	task.wait(1)
 	clear()
 
-	-- Starting countdown
 	for i = StartingCountdown, 1, -1 do
 		if ActivePlayerCount() < MinPlayers then break end
 		say("Starting in " .. i .. "...", 1)
@@ -1524,7 +1262,6 @@ local function RoundSystem()
 	clear()
 	if ActivePlayerCount() < MinPlayers then return end
 
-	-- Start new round
 	newRoundToken()
 
 	local result = { text = "Round ended." }
@@ -1535,57 +1272,35 @@ local function RoundSystem()
 
 	if not ok then
 		warn("[RoundSystem] Round crashed:", err)
-		result = { text = "Round crashed. Resetting...", mode = "FFA" }
+		result = { text = "Round crashed.", mode = "FFA" }
 	end
 
-	-- End round
 	GameOn.Value = false
-	CurrentMode.Value = " "
+	CurrentMode.Value = ""
 	say(result.text, 0)
 
-	-- Calculate and send results
 	calculateRoundResults(result, roundId, pickedMapName, pickedMode)
 
-	-- Display results for a few seconds
 	task.wait(RoundEndDisplayTime)
 	clear()
 
-	-- Send everyone to lobby
 	for _, p in ipairs(Players:GetPlayers()) do
 		if HasCompletedLoading(p) then
 			if LobbyTeam then p.Team = LobbyTeam end
 		end
 	end
 
-	-- Winners skill lock
-	if result.mode == "FFA" and result.winner and result.winner.Character then
-		DisableSkills(result.winner.Character, 3)
-	elseif result.mode == "TEAMS" then
-		for _, plr in ipairs(result.winners or {}) do
-			if plr and plr.Character then
-				DisableSkills(plr.Character, 3)
-			end
-		end
-	end
-
-	-- Cleanup runtime junk
 	RoundRuntime:ClearAllChildren()
-
-	-- Unload map (smooth - just pivots far away)
 	unloadCurrentMap()
 end
 
 -- ============================================================================
--- INITIAL SETUP
+-- INITIALIZATION
 -- ============================================================================
 SetupMaps()
 SetupModes()
+print("[RoundSystem] Initialized")
 
-print("[RoundSystem] Initialized successfully")
-
--- ============================================================================
--- MAIN LOOP
--- ============================================================================
 while task.wait(2) do
 	RoundSystem()
 end
