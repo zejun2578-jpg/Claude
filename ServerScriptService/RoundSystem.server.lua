@@ -50,6 +50,14 @@ local RoundResultsEvent = getOrCreateRemote("RoundResultsEvent", "RemoteEvent")
 local MapLoadingEvent = getOrCreateRemote("MapLoadingEvent", "RemoteEvent")
 local KillFeedEvent = getOrCreateRemote("KillFeedEvent", "RemoteEvent")
 
+-- BindableEvent from KillTracker (for direct kill reporting)
+local KillRegisteredEvent = Remotes:FindFirstChild("KillRegisteredEvent")
+if not KillRegisteredEvent then
+	KillRegisteredEvent = Instance.new("BindableEvent")
+	KillRegisteredEvent.Name = "KillRegisteredEvent"
+	KillRegisteredEvent.Parent = Remotes
+end
+
 -- ============================================================================
 -- SETTINGS VALUES
 -- ============================================================================
@@ -810,11 +818,21 @@ end
 local function trackKill(killer, victim)
 	if not GameOn.Value then return end
 	if killer and killer ~= victim then
+		-- Prevent double-counting (check if already tracked this frame)
+		local killKey = tostring(killer.UserId) .. "_" .. tostring(victim and victim.UserId or 0)
+		if not _G.RecentKills then _G.RecentKills = {} end
+		if _G.RecentKills[killKey] and (os.clock() - _G.RecentKills[killKey]) < 1 then
+			return -- Already tracked this kill recently
+		end
+		_G.RecentKills[killKey] = os.clock()
+
 		RoundKills[killer] = (RoundKills[killer] or 0) + 1
+		print("[RoundSystem] Kill tracked:", killer.Name, "->", victim and victim.Name or "?", "| Total:", RoundKills[killer])
+
 		for _, p in ipairs(Players:GetPlayers()) do
 			KillFeedEvent:FireClient(p, {
 				killer = killer.Name,
-				victim = victim.Name,
+				victim = victim and victim.Name or "Unknown",
 				killerKills = RoundKills[killer]
 			})
 		end
@@ -826,6 +844,14 @@ local function trackKill(killer, victim)
 		end
 	end
 end
+
+-- Listen to KillRegisteredEvent from KillTracker (backup method)
+KillRegisteredEvent.Event:Connect(function(killerPlayer, victimPlayer)
+	if not GameOn.Value then return end
+	if killerPlayer and victimPlayer and killerPlayer ~= victimPlayer then
+		trackKill(killerPlayer, victimPlayer)
+	end
+end)
 
 local function bindDeath(plr)
 	local char = plr.Character
@@ -841,13 +867,22 @@ local function bindDeath(plr)
 	end
 
 	local c = hum.Died:Connect(function()
+		-- Track death time (kills are tracked via KillRegisteredEvent from KillTracker)
+		if not RoundDeathTime[plr] then
+			RoundDeathTime[plr] = os.clock()
+		end
+		RoundDeaths[plr] = (RoundDeaths[plr] or 0) + 1
+
+		-- Also check creator tag as backup (in case KillTracker didn't fire)
 		local creatorTag = hum:FindFirstChild("creator")
 		if creatorTag and creatorTag:IsA("ObjectValue") and creatorTag.Value then
-			trackKill(creatorTag.Value, plr)
-		else
-			trackKill(nil, plr)
+			local killer = creatorTag.Value
+			if killer and killer ~= plr then
+				trackKill(killer, plr)
+			end
 		end
 
+		-- Remove from round state
 		if RoundState.mode == "FFA" then
 			RoundState.FFA[plr] = nil
 		else
