@@ -3,7 +3,7 @@
 -- ============================================================================
 -- CHAOS EFFECTS (CLIENT)
 -- Visual effects for chaos/disaster events
--- Handles meteors, lightning, fog, rain, screen shake, etc.
+-- Uses CameraOverlay module and existing VFX assets from Chaos folder
 -- ============================================================================
 
 local Players = game:GetService("Players")
@@ -11,7 +11,6 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TweenService = game:GetService("TweenService")
 local RunService = game:GetService("RunService")
 local Lighting = game:GetService("Lighting")
-local SoundService = game:GetService("SoundService")
 local Debris = game:GetService("Debris")
 
 local player = Players.LocalPlayer
@@ -25,14 +24,60 @@ local ChaosEvent = Remotes:WaitForChild("ChaosEvent", 10)
 if not ChaosEvent then return end
 
 -- ============================================================================
+-- CHAOS ASSETS (from ReplicatedStorage/Chaos folder)
+-- ============================================================================
+local ChaosFolder = ReplicatedStorage:WaitForChild("Chaos", 10)
+local ModulesFolder = ChaosFolder and ChaosFolder:FindFirstChild("Modules")
+local VFXSFolder = ChaosFolder and ChaosFolder:FindFirstChild("VFXS")
+local ModelsFolder = ChaosFolder and ChaosFolder:FindFirstChild("Models")
+
+-- Load CameraOverlay module if available
+local CameraOverlay = nil
+if ModulesFolder then
+	local overlayModule = ModulesFolder:FindFirstChild("CameraOverlay")
+	if overlayModule then
+		local ok, result = pcall(function()
+			return require(overlayModule)
+		end)
+		if ok then
+			CameraOverlay = result
+			print("[ChaosFX] CameraOverlay module loaded")
+		end
+	end
+end
+
+-- ============================================================================
+-- HELPER: Get VFX particles
+-- ============================================================================
+local function getVFXParticles(name)
+	if not VFXSFolder then return nil end
+	local vfx = VFXSFolder:FindFirstChild(name)
+	if vfx then
+		-- Check for particles folder or direct children
+		local particles = vfx:FindFirstChild("ScreenParticles") or vfx
+		local result = {}
+		for _, child in ipairs(particles:GetDescendants()) do
+			if child:IsA("ParticleEmitter") then
+				table.insert(result, child)
+			end
+		end
+		if #result > 0 then return result end
+		return particles:GetChildren()
+	end
+	return nil
+end
+
+local function getModel(name)
+	if not ModelsFolder then return nil end
+	return ModelsFolder:FindFirstChild(name)
+end
+
+-- ============================================================================
 -- STATE
 -- ============================================================================
 local ActiveEffects = {}
+local ActiveOverlays = {}
 local ScreenShakeConnection = nil
-local RainEmitter = nil
-local FogEffect = nil
-local WindLines = nil
-local ZoneCircle = nil
 local OriginalLightingSettings = {}
 
 -- ============================================================================
@@ -40,6 +85,7 @@ local OriginalLightingSettings = {}
 -- ============================================================================
 local gui = nil
 local announceLabel = nil
+local ZoneCircle = nil
 
 local function createUI()
 	if gui then return end
@@ -67,7 +113,7 @@ local function createUI()
 	announceLabel.TextTransparency = 1
 	announceLabel.Parent = gui
 
-	-- Zone indicator (minimap-style)
+	-- Zone indicator
 	ZoneCircle = Instance.new("Frame")
 	ZoneCircle.Name = "ZoneIndicator"
 	ZoneCircle.AnchorPoint = Vector2.new(1, 0)
@@ -100,9 +146,14 @@ local EventNames = {
 	HeavyGravity = "HEAVY GRAVITY!",
 	LowGravity = "LOW GRAVITY!",
 	Rain = "HEAVY RAIN!",
+	AcidRain = "ACID RAIN!",
 	Slippery = "SLIPPERY SURFACES!",
 	Lava = "RISING LAVA!",
 	ZoneShrink = "ZONE SHRINKING!",
+	Burn = "BURNING!",
+	Storm = "STORM INCOMING!",
+	Volcanic = "VOLCANIC ERUPTION!",
+	Zombie = "ZOMBIE HORDE!",
 }
 
 local function showAnnouncement(eventName)
@@ -112,19 +163,57 @@ local function showAnnouncement(eventName)
 	announceLabel.Text = text
 	announceLabel.TextTransparency = 1
 
-	-- Fade in
 	TweenService:Create(announceLabel, TweenInfo.new(0.3), {
 		TextTransparency = 0,
 		TextStrokeTransparency = 0.5
 	}):Play()
 
-	-- Hold then fade out
 	task.delay(2.5, function()
 		TweenService:Create(announceLabel, TweenInfo.new(0.5), {
 			TextTransparency = 1,
 			TextStrokeTransparency = 1
 		}):Play()
 	end)
+end
+
+-- ============================================================================
+-- CAMERA OVERLAY EFFECTS (using your CameraOverlay module)
+-- ============================================================================
+local function startCameraOverlay(vfxName, duration, overlayKey)
+	if not CameraOverlay then return nil end
+
+	local particles = getVFXParticles(vfxName)
+	if not particles then
+		-- Try getting from ScreenParticles subfolder
+		if VFXSFolder then
+			local screenParticles = VFXSFolder:FindFirstChild("ScreenParticles")
+			if screenParticles then
+				local folder = screenParticles:FindFirstChild(vfxName)
+				if folder then
+					particles = folder:GetChildren()
+				end
+			end
+		end
+	end
+
+	if not particles or #particles == 0 then
+		warn("[ChaosFX] No particles found for:", vfxName)
+		return nil
+	end
+
+	local overlay = CameraOverlay:Start(particles, duration)
+	if overlay and overlayKey then
+		ActiveOverlays[overlayKey] = overlay
+	end
+	return overlay
+end
+
+local function stopCameraOverlay(overlayKey)
+	local overlay = ActiveOverlays[overlayKey]
+	if overlay and overlay.Parent then
+		overlay:SetAttribute("Destroy", true)
+	end
+	ActiveOverlays[overlayKey] = nil
 end
 
 -- ============================================================================
@@ -140,8 +229,6 @@ local function startScreenShake(intensity, duration)
 	shakeStartTime = os.clock()
 
 	if ScreenShakeConnection then return end
-
-	local originalCFrame = camera.CFrame
 
 	ScreenShakeConnection = RunService.RenderStepped:Connect(function(dt)
 		if os.clock() - shakeStartTime > shakeDuration or shakeIntensity <= 0 then
@@ -190,7 +277,6 @@ local function createMeteorWarningIndicator(position)
 	indicator.Transparency = 0.7
 	indicator.Parent = workspace
 
-	-- Pulse effect
 	task.spawn(function()
 		for i = 1, 10 do
 			if indicator and indicator.Parent then
@@ -207,7 +293,6 @@ local function createMeteorWarningIndicator(position)
 end
 
 local function createMeteorImpact(position)
-	-- Screen shake
 	local char = player.Character
 	if char then
 		local hrp = char:FindFirstChild("HumanoidRootPart")
@@ -220,35 +305,53 @@ local function createMeteorImpact(position)
 		end
 	end
 
-	-- Flash effect
-	local flash = Instance.new("Part")
-	flash.Name = "ImpactFlash"
-	flash.Shape = Enum.PartType.Ball
-	flash.Size = Vector3.new(5, 5, 5)
-	flash.Position = position
-	flash.Anchored = true
-	flash.CanCollide = false
-	flash.Material = Enum.Material.Neon
-	flash.BrickColor = BrickColor.new("Bright orange")
-	flash.Parent = workspace
+	-- Use Meteor Explosion VFX if available
+	local explosionVFX = getVFXParticles("Meteor Explosion")
+	if explosionVFX then
+		local part = Instance.new("Part")
+		part.Size = Vector3.new(1, 1, 1)
+		part.Position = position
+		part.Anchored = true
+		part.CanCollide = false
+		part.Transparency = 1
+		part.Parent = workspace
 
-	local light = Instance.new("PointLight")
-	light.Brightness = 5
-	light.Range = 40
-	light.Color = Color3.fromRGB(255, 150, 0)
-	light.Parent = flash
+		for _, emitter in ipairs(explosionVFX) do
+			local clone = emitter:Clone()
+			clone.Parent = part
+			clone.Enabled = true
+			task.delay(0.5, function()
+				clone.Enabled = false
+			end)
+		end
 
-	-- Expand and fade
-	TweenService:Create(flash, TweenInfo.new(0.3), {
-		Size = Vector3.new(30, 30, 30),
-		Transparency = 1
-	}):Play()
+		Debris:AddItem(part, 3)
+	else
+		-- Fallback explosion
+		local flash = Instance.new("Part")
+		flash.Name = "ImpactFlash"
+		flash.Shape = Enum.PartType.Ball
+		flash.Size = Vector3.new(5, 5, 5)
+		flash.Position = position
+		flash.Anchored = true
+		flash.CanCollide = false
+		flash.Material = Enum.Material.Neon
+		flash.BrickColor = BrickColor.new("Bright orange")
+		flash.Parent = workspace
 
-	TweenService:Create(light, TweenInfo.new(0.3), {
-		Brightness = 0
-	}):Play()
+		local light = Instance.new("PointLight")
+		light.Brightness = 5
+		light.Range = 40
+		light.Color = Color3.fromRGB(255, 150, 0)
+		light.Parent = flash
 
-	Debris:AddItem(flash, 0.5)
+		TweenService:Create(flash, TweenInfo.new(0.3), {
+			Size = Vector3.new(30, 30, 30),
+			Transparency = 1
+		}):Play()
+
+		Debris:AddItem(flash, 0.5)
+	end
 end
 
 -- ============================================================================
@@ -267,7 +370,6 @@ local function createLightningWarning(position, duration)
 	warning.Transparency = 0.6
 	warning.Parent = workspace
 
-	-- Pulse
 	task.spawn(function()
 		local elapsed = 0
 		while warning and warning.Parent and elapsed < duration do
@@ -281,7 +383,7 @@ local function createLightningWarning(position, duration)
 end
 
 local function createLightningBolt(position)
-	-- Flash screen
+	-- Screen flash
 	local flash = Instance.new("Frame")
 	flash.Size = UDim2.fromScale(1, 1)
 	flash.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
@@ -296,37 +398,55 @@ local function createLightningBolt(position)
 
 	Debris:AddItem(flash, 0.2)
 
-	-- Lightning bolt visual
-	local boltHeight = 200
-	local bolt = Instance.new("Part")
-	bolt.Name = "LightningBolt"
-	bolt.Size = Vector3.new(3, boltHeight, 3)
-	bolt.CFrame = CFrame.new(position + Vector3.new(0, boltHeight / 2, 0))
-	bolt.Anchored = true
-	bolt.CanCollide = false
-	bolt.Material = Enum.Material.Neon
-	bolt.BrickColor = BrickColor.new("Bright yellow")
-	bolt.Parent = workspace
+	-- Use Lightning model if available
+	local lightningModel = getModel("Lightning")
+	if lightningModel then
+		local clone = lightningModel:Clone()
+		clone:PivotTo(CFrame.new(position + Vector3.new(0, 100, 0)))
+		clone.Parent = workspace
 
-	local light = Instance.new("PointLight")
-	light.Brightness = 10
-	light.Range = 60
-	light.Color = Color3.fromRGB(255, 255, 200)
-	light.Parent = bolt
+		-- Enable any particle effects
+		for _, desc in ipairs(clone:GetDescendants()) do
+			if desc:IsA("ParticleEmitter") then
+				desc.Enabled = true
+				task.delay(0.3, function()
+					desc.Enabled = false
+				end)
+			end
+		end
 
-	-- Quick fade
-	TweenService:Create(bolt, TweenInfo.new(0.2), {
-		Transparency = 1
-	}):Play()
+		Debris:AddItem(clone, 2)
+	else
+		-- Fallback bolt
+		local boltHeight = 200
+		local bolt = Instance.new("Part")
+		bolt.Name = "LightningBolt"
+		bolt.Size = Vector3.new(3, boltHeight, 3)
+		bolt.CFrame = CFrame.new(position + Vector3.new(0, boltHeight / 2, 0))
+		bolt.Anchored = true
+		bolt.CanCollide = false
+		bolt.Material = Enum.Material.Neon
+		bolt.BrickColor = BrickColor.new("Bright yellow")
+		bolt.Parent = workspace
 
-	Debris:AddItem(bolt, 0.3)
+		local light = Instance.new("PointLight")
+		light.Brightness = 10
+		light.Range = 60
+		light.Color = Color3.fromRGB(255, 255, 200)
+		light.Parent = bolt
 
-	-- Screen shake
+		TweenService:Create(bolt, TweenInfo.new(0.2), {
+			Transparency = 1
+		}):Play()
+
+		Debris:AddItem(bolt, 0.3)
+	end
+
 	startScreenShake(1.5, 0.3)
 end
 
 -- ============================================================================
--- FOG EFFECTS
+-- LIGHTING EFFECTS (Fog, Rain, Storm)
 -- ============================================================================
 local function saveLightingSettings()
 	OriginalLightingSettings.FogEnd = Lighting.FogEnd
@@ -361,76 +481,94 @@ local function startFog(density, duration)
 		Ambient = Color3.fromRGB(80, 80, 80)
 	}):Play()
 
-	FogEffect = {
-		endTime = os.clock() + duration
-	}
+	ActiveEffects.fog = { endTime = os.clock() + duration }
 end
 
 local function endFog()
 	restoreLightingSettings()
-	FogEffect = nil
+	ActiveEffects.fog = nil
 end
 
 -- ============================================================================
--- RAIN EFFECTS
+-- RAIN / ACID RAIN (using your VFX)
 -- ============================================================================
-local function startRain(intensity, duration)
-	if RainEmitter then return end
-
-	-- Create rain attachment
-	local attachment = Instance.new("Attachment")
-	attachment.Name = "RainAttachment"
-	attachment.Parent = workspace.Terrain
-
-	RainEmitter = Instance.new("ParticleEmitter")
-	RainEmitter.Name = "Rain"
-	RainEmitter.Rate = 500 * intensity
-	RainEmitter.Lifetime = NumberRange.new(1, 2)
-	RainEmitter.Speed = NumberRange.new(50, 80)
-	RainEmitter.SpreadAngle = Vector2.new(10, 10)
-	RainEmitter.Rotation = NumberRange.new(0, 0)
-	RainEmitter.RotSpeed = NumberRange.new(0, 0)
-	RainEmitter.Size = NumberSequence.new({
-		NumberSequenceKeypoint.new(0, 0.1),
-		NumberSequenceKeypoint.new(1, 0.1)
-	})
-	RainEmitter.Transparency = NumberSequence.new({
-		NumberSequenceKeypoint.new(0, 0.3),
-		NumberSequenceKeypoint.new(1, 0.7)
-	})
-	RainEmitter.Color = ColorSequence.new(Color3.fromRGB(180, 200, 255))
-	RainEmitter.EmissionDirection = Enum.NormalId.Bottom
-	RainEmitter.Parent = attachment
-
-	-- Darken scene
+local function startRain(intensity, duration, isAcid)
 	saveLightingSettings()
+
 	TweenService:Create(Lighting, TweenInfo.new(2), {
 		Brightness = 0.7,
 		Ambient = Color3.fromRGB(100, 100, 120)
 	}):Play()
 
-	ActiveEffects.rain = {
-		attachment = attachment,
-		emitter = RainEmitter,
-		endTime = os.clock() + duration
-	}
-end
+	-- Use CameraOverlay with rain particles
+	local vfxName = isAcid and "Acid Rain" or "Rain"
+	startCameraOverlay(vfxName, duration, "rain")
 
-local function endRain()
-	if ActiveEffects.rain then
-		if ActiveEffects.rain.emitter then
-			ActiveEffects.rain.emitter.Enabled = false
-		end
-		task.delay(2, function()
-			if ActiveEffects.rain and ActiveEffects.rain.attachment then
-				ActiveEffects.rain.attachment:Destroy()
+	-- Also try to use GroundHitRain if available
+	local groundRain = getVFXParticles("GroundHitRain")
+	if groundRain then
+		-- Spawn ground rain particles around player
+		ActiveEffects.rainLoop = RunService.RenderStepped:Connect(function()
+			local char = player.Character
+			if not char then return end
+			local hrp = char:FindFirstChild("HumanoidRootPart")
+			if not hrp then return end
+
+			if math.random() > 0.95 then
+				local offset = Vector3.new(math.random(-30, 30), 0, math.random(-30, 30))
+				local rayResult = workspace:Raycast(hrp.Position + offset + Vector3.new(0, 50, 0), Vector3.new(0, -100, 0))
+				if rayResult then
+					local splash = Instance.new("Part")
+					splash.Size = Vector3.new(0.5, 0.5, 0.5)
+					splash.Position = rayResult.Position
+					splash.Anchored = true
+					splash.CanCollide = false
+					splash.Transparency = 1
+					splash.Parent = workspace
+
+					for _, emitter in ipairs(groundRain) do
+						local clone = emitter:Clone()
+						clone.Parent = splash
+						clone:Emit(5)
+					end
+
+					Debris:AddItem(splash, 1)
+				end
 			end
-			ActiveEffects.rain = nil
-			RainEmitter = nil
 		end)
 	end
 
+	ActiveEffects.rain = { endTime = os.clock() + duration }
+end
+
+local function endRain()
+	stopCameraOverlay("rain")
+
+	if ActiveEffects.rainLoop then
+		ActiveEffects.rainLoop:Disconnect()
+		ActiveEffects.rainLoop = nil
+	end
+
 	restoreLightingSettings()
+	ActiveEffects.rain = nil
+end
+
+-- ============================================================================
+-- BURN SCREEN EFFECT
+-- ============================================================================
+local function startBurnScreen(duration)
+	-- Use BurnScreen or BurningScreen VFX
+	startCameraOverlay("BurnScreen", duration, "burn")
+	if not ActiveOverlays.burn then
+		startCameraOverlay("BurningScreen", duration, "burn")
+	end
+
+	ActiveEffects.burn = { endTime = os.clock() + duration }
+end
+
+local function endBurnScreen()
+	stopCameraOverlay("burn")
+	ActiveEffects.burn = nil
 end
 
 -- ============================================================================
@@ -439,10 +577,12 @@ end
 local WindConnection = nil
 
 local function startWind(direction, force, duration)
-	-- Create wind lines visual
 	if WindConnection then
 		WindConnection:Disconnect()
 	end
+
+	-- Use Wind Gusts VFX if available
+	startCameraOverlay("Wind Gusts", duration, "wind")
 
 	local windGui = Instance.new("Frame")
 	windGui.Name = "WindEffect"
@@ -450,7 +590,6 @@ local function startWind(direction, force, duration)
 	windGui.BackgroundTransparency = 1
 	windGui.Parent = gui
 
-	-- Create streaking lines
 	WindConnection = RunService.RenderStepped:Connect(function()
 		if math.random() > 0.7 then
 			local line = Instance.new("Frame")
@@ -471,10 +610,7 @@ local function startWind(direction, force, duration)
 		end
 	end)
 
-	ActiveEffects.wind = {
-		gui = windGui,
-		endTime = os.clock() + duration
-	}
+	ActiveEffects.wind = { gui = windGui, endTime = os.clock() + duration }
 end
 
 local function endWind()
@@ -483,6 +619,8 @@ local function endWind()
 		WindConnection = nil
 	end
 
+	stopCameraOverlay("wind")
+
 	if ActiveEffects.wind and ActiveEffects.wind.gui then
 		ActiveEffects.wind.gui:Destroy()
 	end
@@ -490,7 +628,7 @@ local function endWind()
 end
 
 -- ============================================================================
--- GRAVITY EFFECTS
+-- GRAVITY INDICATOR
 -- ============================================================================
 local function showGravityIndicator(multiplier, duration, heavy)
 	local indicator = Instance.new("TextLabel")
@@ -510,21 +648,24 @@ local function showGravityIndicator(multiplier, duration, heavy)
 	corner.CornerRadius = UDim.new(0, 8)
 	corner.Parent = indicator
 
-	ActiveEffects.gravity = {
-		indicator = indicator,
-		endTime = os.clock() + duration
-	}
+	-- Use Low Gravity Ground VFX if not heavy
+	if not heavy then
+		startCameraOverlay("Low Gravity Ground", duration, "gravity")
+	end
+
+	ActiveEffects.gravity = { indicator = indicator, endTime = os.clock() + duration }
 end
 
 local function hideGravityIndicator()
 	if ActiveEffects.gravity and ActiveEffects.gravity.indicator then
 		ActiveEffects.gravity.indicator:Destroy()
 	end
+	stopCameraOverlay("gravity")
 	ActiveEffects.gravity = nil
 end
 
 -- ============================================================================
--- ZONE SHRINK EFFECTS
+-- ZONE SHRINK
 -- ============================================================================
 local ZoneShrinkData = nil
 local ZoneConnection = nil
@@ -542,23 +683,32 @@ local function startZoneShrink(center, startRadius, endRadius, duration)
 		ZoneCircle.Visible = true
 	end
 
-	-- 3D zone visualization
-	local zonePart = Instance.new("Part")
-	zonePart.Name = "ZoneWall"
-	zonePart.Shape = Enum.PartType.Cylinder
-	zonePart.Size = Vector3.new(5, startRadius * 2, startRadius * 2)
-	zonePart.CFrame = CFrame.new(center) * CFrame.Angles(0, 0, math.rad(90))
-	zonePart.Anchored = true
-	zonePart.CanCollide = false
-	zonePart.Material = Enum.Material.ForceField
-	zonePart.BrickColor = BrickColor.new("Really red")
-	zonePart.Transparency = 0.8
-	zonePart.Parent = workspace
+	-- Use Safe Zone Edge VFX if available
+	local safeZoneVFX = getModel("Safe Zone Edge")
+	local zonePart
 
-	ActiveEffects.zone = {
-		part = zonePart,
-		data = ZoneShrinkData
-	}
+	if safeZoneVFX then
+		zonePart = safeZoneVFX:Clone()
+		zonePart:PivotTo(CFrame.new(center))
+		zonePart.Parent = workspace
+	else
+		zonePart = Instance.new("Part")
+		zonePart.Name = "ZoneWall"
+		zonePart.Shape = Enum.PartType.Cylinder
+		zonePart.Size = Vector3.new(5, startRadius * 2, startRadius * 2)
+		zonePart.CFrame = CFrame.new(center) * CFrame.Angles(0, 0, math.rad(90))
+		zonePart.Anchored = true
+		zonePart.CanCollide = false
+		zonePart.Material = Enum.Material.ForceField
+		zonePart.BrickColor = BrickColor.new("Really red")
+		zonePart.Transparency = 0.8
+		zonePart.Parent = workspace
+	end
+
+	ActiveEffects.zone = { part = zonePart, data = ZoneShrinkData }
+
+	-- Also use Storm Wall FX around edges
+	startCameraOverlay("Storm Wall FX", duration, "stormwall")
 
 	ZoneConnection = RunService.RenderStepped:Connect(function()
 		if not ZoneShrinkData then return end
@@ -567,19 +717,18 @@ local function startZoneShrink(center, startRadius, endRadius, duration)
 		local progress = math.min(1, elapsed / ZoneShrinkData.duration)
 		local currentRadius = ZoneShrinkData.startRadius - (ZoneShrinkData.startRadius - ZoneShrinkData.endRadius) * progress
 
-		if zonePart and zonePart.Parent then
+		if zonePart and zonePart.Parent and zonePart:IsA("Part") then
 			zonePart.Size = Vector3.new(5, currentRadius * 2, currentRadius * 2)
 		end
 
-		-- Check if player is outside zone
+		-- Red vignette when outside
 		local char = player.Character
 		if char then
 			local hrp = char:FindFirstChild("HumanoidRootPart")
 			if hrp then
 				local dist = (Vector3.new(hrp.Position.X, 0, hrp.Position.Z) - Vector3.new(center.X, 0, center.Z)).Magnitude
 				if dist > currentRadius then
-					-- Red vignette warning
-					-- Already handled by damage
+					startCameraOverlay("ScreenDistortionGlow", 1, "zonedamage")
 				end
 			end
 		end
@@ -601,14 +750,19 @@ local function endZoneShrink()
 	if ActiveEffects.zone and ActiveEffects.zone.part then
 		ActiveEffects.zone.part:Destroy()
 	end
+
+	stopCameraOverlay("stormwall")
+	stopCameraOverlay("zonedamage")
 	ActiveEffects.zone = nil
 end
 
 -- ============================================================================
--- LAVA EFFECTS
+-- LAVA / VOLCANIC
 -- ============================================================================
 local function startLava()
-	-- Add red tint to screen when lava is rising
+	-- Use Volcanic Eruption VFX
+	startCameraOverlay("Volcanic Eruption", 999, "lava")
+
 	local tint = Instance.new("Frame")
 	tint.Name = "LavaTint"
 	tint.Size = UDim2.fromScale(1, 1)
@@ -617,12 +771,12 @@ local function startLava()
 	tint.BorderSizePixel = 0
 	tint.Parent = gui
 
-	ActiveEffects.lava = {
-		tint = tint
-	}
+	ActiveEffects.lava = { tint = tint }
 end
 
 local function endLava()
+	stopCameraOverlay("lava")
+
 	if ActiveEffects.lava and ActiveEffects.lava.tint then
 		TweenService:Create(ActiveEffects.lava.tint, TweenInfo.new(1), {
 			BackgroundTransparency = 1
@@ -658,17 +812,73 @@ local function showSlipperyIndicator(duration)
 	corner.CornerRadius = UDim.new(0, 8)
 	corner.Parent = indicator
 
-	ActiveEffects.slippery = {
-		indicator = indicator,
-		endTime = os.clock() + duration
-	}
+	-- Use Slippery Ground VFX
+	startCameraOverlay("Slippery Ground", duration, "slippery")
+
+	ActiveEffects.slippery = { indicator = indicator, endTime = os.clock() + duration }
 end
 
 local function hideSlipperyIndicator()
 	if ActiveEffects.slippery and ActiveEffects.slippery.indicator then
 		ActiveEffects.slippery.indicator:Destroy()
 	end
+	stopCameraOverlay("slippery")
 	ActiveEffects.slippery = nil
+end
+
+-- ============================================================================
+-- EARTHQUAKE
+-- ============================================================================
+local function startEarthquake(intensity, duration)
+	startScreenShake(intensity, duration)
+	startCameraOverlay("Earthquake", duration, "earthquake")
+
+	-- Use ScreenDistortionGlow for visual effect
+	startCameraOverlay("ScreenDistortionGlow", duration, "quakedistort")
+end
+
+local function endEarthquake()
+	stopScreenShake()
+	stopCameraOverlay("earthquake")
+	stopCameraOverlay("quakedistort")
+end
+
+-- ============================================================================
+-- STORM
+-- ============================================================================
+local function startStorm(duration)
+	saveLightingSettings()
+
+	TweenService:Create(Lighting, TweenInfo.new(2), {
+		Brightness = 0.3,
+		Ambient = Color3.fromRGB(50, 50, 70),
+		FogEnd = 300,
+		FogColor = Color3.fromRGB(80, 80, 100)
+	}):Play()
+
+	startCameraOverlay("Storm Visuals", duration, "storm")
+
+	-- Spawn dark clouds model
+	local darkClouds = getModel("DarkClouds")
+	if darkClouds then
+		local clone = darkClouds:Clone()
+		clone.Parent = workspace
+		ActiveEffects.stormClouds = clone
+	end
+
+	ActiveEffects.storm = { endTime = os.clock() + duration }
+end
+
+local function endStorm()
+	restoreLightingSettings()
+	stopCameraOverlay("storm")
+
+	if ActiveEffects.stormClouds then
+		ActiveEffects.stormClouds:Destroy()
+		ActiveEffects.stormClouds = nil
+	end
+
+	ActiveEffects.storm = nil
 end
 
 -- ============================================================================
@@ -683,7 +893,16 @@ local function cleanupAllEffects()
 	endZoneShrink()
 	endLava()
 	hideSlipperyIndicator()
+	endBurnScreen()
+	endEarthquake()
+	endStorm()
 	restoreLightingSettings()
+
+	-- Stop all camera overlays
+	for key, _ in pairs(ActiveOverlays) do
+		stopCameraOverlay(key)
+	end
+	ActiveOverlays = {}
 end
 
 -- ============================================================================
@@ -728,10 +947,10 @@ ChaosEvent.OnClientEvent:Connect(function(data)
 	-- Earthquake events
 	elseif event == "EarthquakeStart" then
 		showAnnouncement("Earthquake")
-		startScreenShake(data.intensity or 3, data.duration or 5)
+		startEarthquake(data.intensity or 3, data.duration or 5)
 
 	elseif event == "EarthquakeEnd" then
-		stopScreenShake()
+		endEarthquake()
 
 	-- Wind events
 	elseif event == "WindStart" then
@@ -764,10 +983,14 @@ ChaosEvent.OnClientEvent:Connect(function(data)
 	-- Rain events
 	elseif event == "RainStart" then
 		showAnnouncement("Rain")
-		startRain(data.intensity or 0.8, data.duration or 20)
+		startRain(data.intensity or 0.8, data.duration or 20, false)
 
 	elseif event == "RainEnd" then
 		endRain()
+
+	elseif event == "AcidRainStart" then
+		showAnnouncement("AcidRain")
+		startRain(data.intensity or 0.8, data.duration or 20, true)
 
 	-- Slippery events
 	elseif event == "SlipperyStart" then
@@ -793,6 +1016,22 @@ ChaosEvent.OnClientEvent:Connect(function(data)
 	elseif event == "ZoneShrinkEnd" then
 		endZoneShrink()
 
+	-- Burn events
+	elseif event == "BurnStart" then
+		showAnnouncement("Burn")
+		startBurnScreen(data.duration or 10)
+
+	elseif event == "BurnEnd" then
+		endBurnScreen()
+
+	-- Storm events
+	elseif event == "StormStart" then
+		showAnnouncement("Storm")
+		startStorm(data.duration or 30)
+
+	elseif event == "StormEnd" then
+		endStorm()
+
 	-- Cleanup
 	elseif event == "Cleanup" then
 		cleanupAllEffects()
@@ -806,4 +1045,4 @@ player.CharacterAdded:Connect(function()
 	cleanupAllEffects()
 end)
 
-print("[ChaosFX] Initialized")
+print("[ChaosFX] Initialized - Using Chaos folder assets")
