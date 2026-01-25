@@ -341,9 +341,9 @@ local function createLightningBolt(startPos, endPos)
 	light.Color = Color3.fromRGB(200, 220, 255)
 	light.Parent = bolt
 
-	-- Fade out
+	-- Fade out by tweening width (Transparency is NumberSequence, can't tween)
 	task.delay(0.1, function()
-		TweenService:Create(beam, TweenInfo.new(0.15), { Transparency = NumberSequence.new(1) }):Play()
+		TweenService:Create(beam, TweenInfo.new(0.15), { Width0 = 0, Width1 = 0 }):Play()
 		TweenService:Create(light, TweenInfo.new(0.15), { Brightness = 0 }):Play()
 	end)
 
@@ -864,10 +864,12 @@ local function event_AcidRain(center, duration)
 			local hrp = getHRP(p)
 			if hrp then
 				local coverParams = RaycastParams.new()
+				coverParams.FilterType = Enum.RaycastFilterType.Exclude
 				coverParams.FilterDescendantsInstances = {p.Character, ChaosRuntime}
-				local coverCheck = Workspace:Raycast(hrp.Position, Vector3.new(0, 80, 0), coverParams)
+				local coverCheck = Workspace:Raycast(hrp.Position + Vector3.new(0, 3, 0), Vector3.new(0, 100, 0), coverParams)
 
 				if not coverCheck then
+					-- No roof above - take acid damage
 					damagePlayer(p, 5)
 					firePlayer(p, { type = "effect", effect = "acid_burn" })
 				end
