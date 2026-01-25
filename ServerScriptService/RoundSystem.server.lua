@@ -1314,6 +1314,17 @@ local function RoundSystem()
 	CurrentMode.Value = ""
 	say(result.text, 0)
 
+	-- Reset gravity (in case chaos events changed it)
+	workspace.Gravity = 196.2
+
+	-- Cleanup chaos effects via remote
+	local chaosCleanup = Remotes:FindFirstChild("ChaosEvent")
+	if chaosCleanup then
+		for _, p in ipairs(Players:GetPlayers()) do
+			chaosCleanup:FireClient(p, { event = "Cleanup" })
+		end
+	end
+
 	calculateRoundResults(result, roundId, pickedMapName, pickedMode)
 
 	task.wait(RoundEndDisplayTime)
